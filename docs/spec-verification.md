@@ -10,7 +10,7 @@ tags: [verification, dependencies, blocking-gate, librespot, songbird, rust]
 
 # Introduction
 
-This document is the companion to `spec-architecture-nakatsu.md`. Where that document states
+This document is the companion to `spec-architecture.md`. Where that document states
 what nakatsu must do, this one records what the pinned libraries actually provide.
 
 Section 3.12 of the architecture specification defines six version verifications, VER-001

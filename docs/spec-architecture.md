@@ -15,7 +15,7 @@ nakatsu is not a music-search bot. It does not accept song requests, maintain a 
 
 This specification is self-contained. It defines the complete set of requirements, constraints, interfaces, and acceptance criteria required to implement nakatsu without reference to prior discussion.
 
-Version 1.1 amends version 1.0 with what was learned once the pinned libraries were inspected and the first code was compiled against them. Amended clauses are marked **[A-1.1]** and every one is listed with its reason in Section 12. The companion document `spec-verification-nakatsu.md` carries the evidence behind the Section 3.12 resolutions.
+Version 1.1 amends version 1.0 with what was learned once the pinned libraries were inspected and the first code was compiled against them. Amended clauses are marked **[A-1.1]** and every one is listed with its reason in Section 12. The companion document `spec-verification.md` carries the evidence behind the Section 3.12 resolutions.
 
 ## 1. Purpose & Scope
 
@@ -204,7 +204,7 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 
 The following were blocking pre-implementation checks against the pinned crate versions.
 
-**[A-1.1] All six are RESOLVED.** The evidence, the reference API signatures, and three incidental findings are recorded in `spec-verification-nakatsu.md`, which discharges Section 10 item 2. Outcomes:
+**[A-1.1] All six are RESOLVED.** The evidence, the reference API signatures, and three incidental findings are recorded in `spec-verification.md`, which discharges Section 10 item 2. Outcomes:
 
 | ID | Question | Outcome |
 |---|---|---|
@@ -832,7 +832,7 @@ handle.add_event(Event::Track(TrackEvent::Error), ErrorHandler)?;
 Compliance requires all of the following.
 
 1. All acceptance criteria AC-001 through AC-038 pass.
-2. All six version verifications VER-001 through VER-006 are resolved and documented in the repository before implementation begins. **[A-1.1] Satisfied** by `spec-verification-nakatsu.md`.
+2. All six version verifications VER-001 through VER-006 are resolved and documented in the repository before implementation begins. **[A-1.1] Satisfied** by `spec-verification.md`.
 3. `cargo build --release` succeeds on Windows, macOS, and Linux from a clean checkout, with documented prerequisites.
 4. `cargo clippy -- -D warnings` and `cargo fmt --check` pass.
 5. ~~Coverage thresholds in Section 6.6 are met.~~ **[A-1.1] Withdrawn** with the Section 6.6 descope. The modules named there must still carry tests; no numeric threshold is enforced.
@@ -850,7 +850,7 @@ Compliance requires all of the following.
 
 | Resource | URL |
 |---|---|
-| **Companion: pinned-library verification** | `docs/spec-verification-nakatsu.md` |
+| **Companion: pinned-library verification** | `docs/spec-verification.md` |
 | librespot repository | https://github.com/librespot-org/librespot |
 | librespot-connect API documentation | https://docs.rs/librespot-connect |
 | librespot-playback API documentation | https://docs.rs/librespot-playback |
@@ -871,7 +871,7 @@ build against them. Each marked **[A-1.1]** in place. Nothing in nakatsu's purpo
 acceptance criteria changed; these are corrections of fact and two scope reductions the
 operator requested.
 
-**Resolved by verification** (evidence in `spec-verification-nakatsu.md`)
+**Resolved by verification** (evidence in `spec-verification.md`)
 
 | Clause | Change |
 |---|---|
