@@ -1,6 +1,6 @@
 ---
 title: nakatsu - Spotify Connect Receiver as a Discord Voice Output Device
-version: 1.1
+version: 1.2
 date_created: 2026-08-25
 last_updated: 2026-08-25
 owner: Project owner (self-hosted, single operator)
@@ -96,7 +96,7 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 - **AUD-005**: The audio format at the ring buffer MUST be interleaved stereo `f32` at 48000 Hz.
 - **AUD-006**: The PCM handed to songbird MUST be `f32`, to align with `RawAdapter`'s input format and eliminate a conversion stage. **[A-1.1]** The original wording, "`AudioFormat::F32` MUST be requested from librespot", does not correspond to the 0.8.0 API: `AudioFormat` reaches librespot only through `audio_backend::find`, which constructs the stock operating-system sinks that ARC-002 forbids. `Player::new` takes a sink-building closure and never sees the format. A custom sink therefore *owns* the format choice rather than requesting it, and MUST convert the incoming `AudioPacket::Samples(Vec<f64>)` to `f32` via `Converter::f64_to_f32`.
 - **AUD-007**: Sample rate conversion from 44100 Hz to 48000 Hz MUST occur on the librespot side of the ring buffer, so that the buffer holds only 48000 Hz data.
-- **AUD-008**: **[A-1.1] Resolved by VER-001: `rubato` is mandatory.** librespot 0.8.0 provides no resampling of any kind, hardcodes `SAMPLE_RATE = 44100`, and its decoder rejects any other input rate outright. `rubato` MUST therefore be inserted into the sink path unconditionally. The conditional phrasing of version 1.0 no longer has a live branch.
+- **AUD-008**: **[A-1.1] Resolved by VER-001: `rubato` is mandatory.** librespot 0.8.0 provides no resampling of any kind, hardcodes `SAMPLE_RATE = 44100`, and its decoder rejects any other input rate outright. `rubato` MUST therefore be inserted into the sink path unconditionally. The conditional phrasing of version 1.0 no longer has a live branch. **[A-1.2]** `FftFixedIn` is overlap-add, so the first chunk after construction *or after a reset* returns zero output frames while the overlap buffer fills. Audio therefore begins reaching the ring only after roughly two chunks. A sub-chunk write producing no output is correct behaviour and MUST NOT be treated as a stall.
 - **AUD-009**: Exactly one consumer MUST hold the drain role at all times. Zero consumers is a defect. Two consumers is a defect.
 - **AUD-010**: Audio gain MUST be applied exclusively by librespot's SoftMixer. Songbird track volume MUST remain fixed at `1.0`. Gain MUST NOT be applied at two points in the pipeline.
 - **AUD-011**: `mixer.get_soft_volume()` MUST be supplied to `Player::new`, and the same mixer instance MUST be supplied to `Spirc::new`.
@@ -119,7 +119,7 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 - **FLS-004**: The ring buffer MUST NOT be flushed on pause or stop. Flushing on pause discards audio that librespot has already counted as played, producing cumulative position drift across pause and resume cycles.
 - **FLS-005**: Flush MUST be signalled by incrementing an atomic epoch counter. The signalling context MUST NOT mutate buffer contents.
 - **FLS-006**: The discard operation MUST be performed by the sink on its next `write` invocation, by comparing the shared epoch against a sink-local copy. This eliminates the race between a flush issued on the Spirc event loop and a write in flight on the player thread.
-- **FLS-006a**: **[A-1.1]** The discard MUST also clear the resampler's own input accumulator and call `Resampler::reset`. Because AUD-008 resolved to a fixed-chunk resampler, up to one resampler chunk of the previous track is held *outside* the ring buffer. Clearing only the ring would leak roughly 23 ms of stale audio, exceeding the FLS-007 tolerance.
+- **FLS-006a**: **[A-1.1]** The discard MUST also clear the resampler's own input accumulator and call `Resampler::reset`. Because AUD-008 resolved to a fixed-chunk resampler, up to one resampler chunk of the previous track is held *outside* the ring buffer. Clearing only the ring would leak roughly 23 ms of stale audio, exceeding the FLS-007 tolerance. **[A-1.2]** The reset has a symmetric cost: it restarts the AUD-008 warm-up, so roughly one chunk of *silence* follows every flush. That is a gap rather than stale audio, it is bounded by one chunk, and it is far smaller than the ring depth it replaces, so FLS-007 is unaffected.
 - **FLS-007**: A maximum of one 20 ms frame of stale audio MAY survive a flush. This is an accepted tolerance.
 
 ### 3.5 Spotify Connect Session
@@ -151,11 +151,11 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 | `TRANSFERRED` | Playback moved to a different Connect device | 10 seconds |
 
 - **LIF-002**: All timers MUST be cancelled on resumption of playback or on a non-bot member joining the bound channel.
-- **LIF-003**: The state "voice bound but never activated" MUST be treated as identical to `Stopped`. The `PAUSED` timer MUST be armed at the moment the voice connection is established.
+- **LIF-003**: The state "voice bound but never activated" MUST be treated as identical to `Stopped`. The `PAUSED` timer MUST be armed at the moment the voice connection is established, **[A-1.2]** *unless playback is already in progress at that moment*. Binding mid-track produces no fresh `Playing` event, so the literal version 1.1 wording would arm `PAUSED` against audio that is audibly playing and disconnect 300 seconds later. The timer state machine therefore tracks `playing` and skips the arm in that one case. AC-028 is unaffected: it presumes Spotify has never selected nakatsu, so `playing` is false and the timer arms as specified.
 - **LIF-004**: The `EMPTY_CHANNEL` timer MUST be armed at voice connection establishment if and only if no non-bot member is present.
-- **LIF-005**: Voice release triggered by timer expiry MUST follow the identical code path as `/speaker off`.
+- **LIF-005**: Voice release triggered by timer expiry MUST follow the identical code path as `/speaker off`. **[A-1.2]** Satisfied literally: that path is a single function taking the songbird manager rather than a serenity `Context`, so the timer task calls it directly. Release *detection* is separate and MUST NOT depend on any event a caller has to remember to emit; it is derived from the drain-role watch channel, which also covers a forced Discord disconnect (AC-015) with no extra code.
 - **LIF-006**: A supervisor MUST detect Spotify session death and rebuild the Spirc session. Host sleep, hibernation, and network interruption terminate the session, and it does not self-recover.
-- **LIF-007**: The supervisor MUST restore the voice connection after session rebuild if a voice connection was active prior to session loss.
+- **LIF-007**: The supervisor MUST restore the voice connection after session rebuild if a voice connection was active prior to session loss. **[A-1.2]** "Was active" is decided by whether songbird still holds the call: `/speaker off` and every timer expiry remove it, so a deliberate release can never trigger a restore. This has a known limit. Once songbird abandons a call entirely it forgets the channel, and nakatsu does not shadow it, so that case requires a fresh `/speaker on`. Whether it occurs in practice is unknown until AC-034 is exercised on real hardware.
 - **LIF-008**: Shutdown order MUST be: Spirc shutdown, then buffer drain, then consumer termination. Terminating the consumer before Spirc causes a deadlock on a full ring buffer.
 
 ### 3.8 Constraints
@@ -494,11 +494,13 @@ Checks execute in order. The first failure aborts with an ephemeral reply.
 | **Integration** | Sink to consumer handoff under simulated load, Null Pacer to Voice Reader transitions, `Drop`-based restoration across all termination paths |
 | **Manual** | Spotify Connect device visibility, zeroconf pairing, audio quality in a live voice channel, sleep and wake recovery, cross-platform builds |
 
+**[A-1.2]** The integration level dictates the crate layout. A Rust integration test cannot link a binary crate, so the modules live in a library and `main.rs` is reduced to process wiring: startup order, the serenity event handler, the session supervisor, and the LIF-008 shutdown sequence. This also removes the need for crate-level `dead_code` suppression, since public items of a library are never dead.
+
 ### 6.2 Frameworks
 
 - Built-in `cargo test` with `#[test]` and `#[tokio::test]`.
 - `tokio::time::pause` for deterministic timer testing without wall-clock delay. **[A-1.1]** Prefer `tokio::time::sleep` under a paused clock over `tokio::time::advance`. Under `start_paused`, `sleep` auto-advances to each next timer and lets the task under test be polled between them; `advance` fires only the timers already registered at that instant, so a task that re-arms its interval each iteration is observed to tick exactly once. This produced a false test failure during implementation.
-- `proptest` for ring buffer invariants under randomised write and drain interleavings.
+- `proptest` for ring buffer invariants under randomised write and drain interleavings. **[A-1.2]** In use. Writes are clamped to available room, because AUD-003 makes `write_blocking` park rather than truncate and the property test has no concurrent consumer to release it.
 - **[A-1.1] Descoped by the operator:** `criterion` benchmarking of the sink write path. AUD-008 did resolve in favour of `rubato`, so the version 1.0 precondition is met, but no throughput problem has been observed. Reinstate if the Section 6.7 real-time budget is ever missed.
 
 ### 6.3 Test Doubles
@@ -506,10 +508,11 @@ Checks execute in order. The first failure aborts with an ephemeral reply.
 - **Fake producer**: writes generated PCM at a controllable rate, substituting for librespot. Enables testing of starvation, saturation, and flush without a Spotify account.
 - **Fake consumer**: drains at a controllable rate, substituting for songbird. Enables testing of writer blocking and clock throttling without a Discord connection.
 - Neither the Spotify Connect protocol nor the Discord voice gateway is mocked. Both are covered by manual acceptance testing.
+- **[A-1.2]** The fake producer drives the *real* sink rather than writing to the ring directly, so the resampler and the FLS-006 epoch discard are exercised rather than bypassed. Where an exact sample accounting is the point, as in the saturation and ordering tests, a plain `drain_into` loop stands in for the consumer instead of the `VoiceReader`.
 
 ### 6.4 Test Data Management
 
-Generated sine waves and known sample patterns at 44100 Hz and 48000 Hz. No recorded audio is stored in the repository.
+Generated sine waves and known sample patterns at 44100 Hz and 48000 Hz. No recorded audio is stored in the repository. **[A-1.2]** Sine waves are not a stylistic preference but a requirement of the AUD-008 resampler: `FftFixedIn` annihilates DC, so a constant-valued test signal emerges as silence and a test built on one asserts nothing. Test doubles feeding the sink MUST use a varying signal, and MUST carry phase across successive writes so that an artificial discontinuity does not ring through the resampler.
 
 ### 6.5 CI/CD Integration
 
@@ -606,7 +609,7 @@ A 20 ms interval that runs unconditionally would consume CPU continuously even w
 - **INF-003**: **Outbound network only** - No inbound port forwarding, reverse proxy, or TLS certificate is required. Discord voice uses outbound UDP and WebSocket.
 - **INF-004**: **Sustained upstream bandwidth** - Equal to the configured voice channel bitrate, for the full duration of playback.
 - **INF-005**: **UDP port 5353** - Must be permitted through the host firewall for mDNS advertisement. On Windows, a firewall prompt appears at first run and must be accepted.
-- **INF-006**: **Writable cache directory** - With owner-only permissions, for the credential blob, volume state, and audio cache.
+- **INF-006**: **Writable cache directory** - With owner-only permissions, for the credential blob, volume state, and audio cache. **[A-1.2]** Enforced explicitly on Unix by setting mode `0700`, and verified there. On Windows nakatsu relies on the inherited user-profile ACL, which is owner-only for a directory beneath the operator's own profile but is *not* an explicit DACL. Validation item 9 is therefore met on Unix and met by inheritance, not by construction, on Windows.
 
 ### Data Dependencies
 
@@ -851,6 +854,7 @@ Compliance requires all of the following.
 | Resource | URL |
 |---|---|
 | **Companion: pinned-library verification** | `docs/spec-verification.md` |
+| **Security policy: secrets, revocation, and the SEC-004 publication ban** | `SECURITY.md` |
 | librespot repository | https://github.com/librespot-org/librespot |
 | librespot-connect API documentation | https://docs.rs/librespot-connect |
 | librespot-playback API documentation | https://docs.rs/librespot-playback |
@@ -863,6 +867,57 @@ Compliance requires all of the following.
 | librespot C-ABI wrapper, illustrating in-process PCM extraction | https://github.com/matkhl/librespotclib |
 
 ## 12. Amendment Log
+
+### Version 1.2 - 2026-08-25
+
+Amendments made after implementing milestones 2 through 4 and running the resulting code
+against its own test suite. Each marked **[A-1.2]** in place. Version 1.1 was written after
+reading the pinned crate sources but before most of the code existed; these are the things
+only implementation surfaced. No acceptance criterion changed, and no requirement was
+dropped.
+
+**One deliberate deviation**
+
+| Clause | Change |
+|---|---|
+| LIF-003 | `PAUSED` is not armed at bind time when playback is already in progress. The literal wording would disconnect 300 s into an audibly playing track, because binding mid-track produces no fresh `Playing` event. AC-028 is unaffected |
+
+**Constraints discovered by running the code**
+
+| Clause | Change |
+|---|---|
+| AUD-008 | `FftFixedIn` is overlap-add: its first chunk after construction or reset emits **zero** output frames. A sub-chunk write producing nothing is correct, not a stall |
+| FLS-006a, FLS-007 | The resampler reset restarts that warm-up, so roughly one chunk of silence follows every flush. Bounded, and smaller than the ring depth it replaces, so the tolerance holds |
+| 6.4 | Test signals MUST vary and MUST carry phase across writes. The resampler annihilates DC, so a constant-valued double emerges as silence and asserts nothing |
+| INF-006 | Owner-only cache permissions are explicit (`0700`) and verified on Unix; on Windows they are inherited from the user-profile ACL rather than set as an explicit DACL |
+
+**Clarifications of how a requirement is met**
+
+| Clause | Change |
+|---|---|
+| LIF-005 | The single release path is one function taking the songbird manager, not a serenity `Context`, so the timer task calls it directly. Release *detection* comes from the drain-role watch, which covers forced disconnects (AC-015) with no extra code |
+| LIF-007 | "Voice connection was active" is decided by whether songbird still holds the call, so a deliberate release never triggers a restore. Known limit: once songbird abandons the call it forgets the channel, and that case needs a fresh `/speaker on` |
+| 6.1 | The integration level forces a library plus a thin binary; a Rust integration test cannot link a binary crate |
+| 6.2, 6.3 | `proptest` is in use, with writes clamped to available room. The fake producer drives the real sink rather than the ring, so the resampler and epoch discard are exercised rather than bypassed |
+
+**Status of the validation criteria at this revision.** Items 2, 4, 6, 7, 8, 10, 11, 12 and
+14 pass, the static ones now enforced on CI rather than left to inspection. Item 3 passes:
+`cargo build --release`, the test suite, clippy and rustfmt all succeed on `ubuntu-latest`,
+`macos-latest` and `windows-latest`, satisfying AC-036 and AC-037. Item 5 remains withdrawn.
+Item 9 passes as amended above.
+
+Items 1 and 13 are **unmet, and they are the important ones.** No live Spotify session and
+no live Discord voice connection has ever been established. Every acceptance criterion that
+depends on one is therefore unverified, and 17 of the 38 are not referenced anywhere in the
+source at all. Section 5.1 has no automated coverage whatever. Section 5.2 is covered only
+where it is arithmetic; AC-009 through AC-012 are not, and AC-010 in particular cannot be:
+cumulative position drift across pause and resume is invisible to any unit test. The
+section 5.5 timers are a well-tested state machine that has never released a real voice
+connection. The section 4.7 preflight has never met a real gateway.
+
+Nothing in this specification should be read as evidence that nakatsu works. It is evidence
+that nakatsu builds and passes its own suite on all three supported platforms, and that the
+logic which can be exercised without an account behaves as designed.
 
 ### Version 1.1 - 2026-08-25
 
