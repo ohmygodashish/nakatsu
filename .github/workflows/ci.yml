@@ -1,0 +1,153 @@
+name: CI
+
+# `paths-ignore` rather than `paths`: anything not named here still runs CI, so a new
+# source directory cannot silently skip the build. The allow-list direction fails open.
+#
+# `nakatsu.example.toml` is deliberately absent from this list. The audit job greps it for
+# validation item 7, so a change to it must still run.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.gitignore'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.gitignore'
+      - 'LICENSE'
+
+env:
+  CARGO_TERM_COLOR: always
+  # librespot-core's build script shells out to git; without this it is noise on CI.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # libopus is linked by songbird's driver; pkgconf is how its build script finds it.
+      # cmake builds librespot's native deps. macOS runners ship cmake already.
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopus-dev pkgconf cmake
+
+      - name: Install Windows build dependencies
+        if: runner.os == 'Windows'
+        run: choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
+
+      # CON-004: the floor is set by librespot 0.8.0, and rust-version in Cargo.toml
+      # is what this resolves to.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Every cargo command below passes --locked. Cargo.lock is committed and pins vergen
+      # to 9.0.6 (D-4); regenerating it reintroduces a build failure in librespot-core's
+      # build script, so a job that would have silently updated it must fail loudly.
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --locked --release
+
+      # Live Spotify and Discord tests are excluded by construction: nothing here needs a
+      # token, an account, or a network (spec 6.5).
+      - name: Test
+        run: cargo test --locked
+
+  audit:
+    name: dependency constraints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # ARC-002 has to be checked with `cargo tree`, not grep: librespot-playback ships
+      # rodio-backend as a *default* feature, so a stray `default-features = true`
+      # anywhere reintroduces an OS audio backend invisibly (D-2).
+      - name: No OS audio backend in the tree
+        run: |
+          if cargo tree -e normal | grep -Ei '\balsa|pulse|cpal|rodio|coreaudio'; then
+            echo "ARC-002 violated: an OS audio backend is in the dependency tree"
+            exit 1
+          fi
+
+      # CON-012: exactly one rustls crypto provider, and it is ring. aws-lc-rs in the tree
+      # means two providers can race to install and the process panics at connect time.
+      - name: No aws-lc-rs in the tree
+        run: |
+          if cargo tree -e normal | grep -i aws-lc; then
+            echo "CON-012 violated: aws-lc-rs is in the dependency tree"
+            exit 1
+          fi
+
+      # Validation item 11: the drain role is restored in exactly one place,
+      # `VoiceReader::drop`. Putting a `voice_tx.send(false)` anywhere else defeats the
+      # point of using Drop, which is that it runs on termination paths nobody enumerated.
+      #
+      # awk stops at the `#[cfg(test)]` line so unit tests, which legitimately drive the
+      # flag by hand, are not counted. A plain `grep -c` cannot make that distinction.
+      - name: Drain role restored only in Drop
+        run: |
+          hits=0
+          for f in $(find src -name '*.rs'); do
+            n=$(awk '/^#\[cfg\(test\)\]/{exit} /voice_tx\.send\(false\)/{c++} END{print c+0}' "$f")
+            hits=$((hits + n))
+          done
+          echo "non-test restoration sites: $hits"
+          if [ "$hits" -ne 1 ]; then
+            grep -rn 'voice_tx.send(false)' src/
+            echo "validation item 11 violated: expected exactly one, in VoiceReader::drop"
+            exit 1
+          fi
+
+      # Validation items 6, 7, 10 and 12. Each is a one-line invariant that nothing else
+      # would ever catch: no test fails when a Web API call or a second gain stage appears,
+      # it just quietly stops being the architecture the spec describes. Comments are
+      # stripped first, since every one of these strings is discussed in prose nearby.
+      - name: Architectural invariants
+        run: |
+          fail=0
+          check() {
+            name="$1"; shift
+            if out=$(grep -rHn "$@" 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*(//|#)'); then
+              echo "VIOLATED: $name"; echo "$out"; fail=1
+            else
+              echo "ok: $name"
+            fi
+          }
+          # 6: no Spotify Web API call exists anywhere.
+          check "item 6 (no Spotify Web API)" -E 'api\.spotify\.com|accounts\.spotify\.com' src/
+          # 7: nakatsu defines no Spotify OAuth material of its own. librespot's internal
+          #    SessionConfig::client_id is a different thing and is not in these files.
+          check "item 7 (no client id/secret/redirect)" -E 'client_id|client_secret|redirect' src/config.rs nakatsu.example.toml
+          # 10: the Voice Reader must never return Ok(0); songbird reads it as end of stream.
+          check "item 10 (no Ok(0) in the reader)" -F 'Ok(0)' src/audio.rs
+          # 12: gain lives exclusively in librespot's SoftMixer (AUD-010). Track volume
+          #     is reachable only through the `TrackHandle` that `play_only_input` returns,
+          #     and nakatsu drops it on the floor. Banning the type and any binding of that
+          #     return value makes a second gain stage unreachable rather than merely absent.
+          check "item 12a (no TrackHandle)" -F 'TrackHandle' src/
+          check "item 12b (play_only_input handle is discarded)" -E 'let[^=]*=.*play_only_input|play_only_input.*\.set_volume' src/
+          exit $fail
