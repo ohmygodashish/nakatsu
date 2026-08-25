@@ -1,6 +1,6 @@
 ---
 title: nakatsu - Spotify Connect Receiver as a Discord Voice Output Device
-version: 1.0
+version: 1.1
 date_created: 2026-08-25
 last_updated: 2026-08-25
 owner: Project owner (self-hosted, single operator)
@@ -14,6 +14,8 @@ nakatsu is a self-hosted Discord bot, written in Rust, that registers itself as 
 nakatsu is not a music-search bot. It does not accept song requests, maintain a queue, or resolve search terms. It behaves as a network speaker: the Spotify client selects the content, and nakatsu renders that content into a Discord voice channel. A limited set of Discord slash commands provides transport control that is bidirectionally synchronised with the Spotify client.
 
 This specification is self-contained. It defines the complete set of requirements, constraints, interfaces, and acceptance criteria required to implement nakatsu without reference to prior discussion.
+
+Version 1.1 amends version 1.0 with what was learned once the pinned libraries were inspected and the first code was compiled against them. Amended clauses are marked **[A-1.1]** and every one is listed with its reason in Section 12. The companion document `spec-verification-nakatsu.md` carries the evidence behind the Section 3.12 resolutions.
 
 ## 1. Purpose & Scope
 
@@ -80,7 +82,7 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 ### 3.1 Core Architecture
 
 - **ARC-001**: librespot MUST be embedded as a library dependency. nakatsu MUST NOT spawn librespot as a child process, and MUST NOT communicate with it over pipes, files, or sockets.
-- **ARC-002**: Audio MUST flow through a custom implementation of `librespot_playback::audio_backend::Sink`. No operating-system audio backend (ALSA, PulseAudio, WASAPI, CoreAudio, rodio) may be initialised.
+- **ARC-002**: Audio MUST flow through a custom implementation of `librespot_playback::audio_backend::Sink`. No operating-system audio backend (ALSA, PulseAudio, WASAPI, CoreAudio, rodio) may be initialised. **[A-1.1]** `librespot-playback` 0.8.0 enables `rodio-backend` as a *default* feature, so every librespot dependency MUST be declared with `default-features = false`. Omitting this violates this clause silently, at dependency-resolution time rather than in source. Verify with `cargo tree`, per Section 10 item 8.
 - **ARC-003**: The system MUST maintain exactly three concurrent execution contexts: a Tokio runtime hosting serenity and songbird, a synchronous librespot player thread, and the Spirc event loop running on the Tokio runtime.
 - **ARC-004**: The ring buffer MUST be the only shared mutable state between the librespot player thread and the consumer. All other cross-context communication MUST use message passing.
 - **ARC-005**: The sink implementation MUST use `std::sync` synchronisation primitives. It MUST NOT use Tokio synchronisation primitives and MUST NOT be `async`.
@@ -92,9 +94,9 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 - **AUD-003**: When the ring buffer is full, `Sink::write` MUST block, thereby throttling librespot to real-time decode rate.
 - **AUD-004**: `Sink::write` MUST NOT block indefinitely. It MUST block with a timeout or honour a cancellation token, to permit clean process shutdown.
 - **AUD-005**: The audio format at the ring buffer MUST be interleaved stereo `f32` at 48000 Hz.
-- **AUD-006**: `AudioFormat::F32` MUST be requested from librespot, to align with songbird's `RawAdapter` input format and eliminate a conversion stage.
+- **AUD-006**: The PCM handed to songbird MUST be `f32`, to align with `RawAdapter`'s input format and eliminate a conversion stage. **[A-1.1]** The original wording, "`AudioFormat::F32` MUST be requested from librespot", does not correspond to the 0.8.0 API: `AudioFormat` reaches librespot only through `audio_backend::find`, which constructs the stock operating-system sinks that ARC-002 forbids. `Player::new` takes a sink-building closure and never sees the format. A custom sink therefore *owns* the format choice rather than requesting it, and MUST convert the incoming `AudioPacket::Samples(Vec<f64>)` to `f32` via `Converter::f64_to_f32`.
 - **AUD-007**: Sample rate conversion from 44100 Hz to 48000 Hz MUST occur on the librespot side of the ring buffer, so that the buffer holds only 48000 Hz data.
-- **AUD-008**: If librespot 0.8.0 provides internal resampling to 48000 Hz, that facility MUST be used. If it does not, `rubato` MUST be inserted into the sink path. See VER-001.
+- **AUD-008**: **[A-1.1] Resolved by VER-001: `rubato` is mandatory.** librespot 0.8.0 provides no resampling of any kind, hardcodes `SAMPLE_RATE = 44100`, and its decoder rejects any other input rate outright. `rubato` MUST therefore be inserted into the sink path unconditionally. The conditional phrasing of version 1.0 no longer has a live branch.
 - **AUD-009**: Exactly one consumer MUST hold the drain role at all times. Zero consumers is a defect. Two consumers is a defect.
 - **AUD-010**: Audio gain MUST be applied exclusively by librespot's SoftMixer. Songbird track volume MUST remain fixed at `1.0`. Gain MUST NOT be applied at two points in the pipeline.
 - **AUD-011**: `mixer.get_soft_volume()` MUST be supplied to `Player::new`, and the same mixer instance MUST be supplied to `Spirc::new`.
@@ -117,6 +119,7 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 - **FLS-004**: The ring buffer MUST NOT be flushed on pause or stop. Flushing on pause discards audio that librespot has already counted as played, producing cumulative position drift across pause and resume cycles.
 - **FLS-005**: Flush MUST be signalled by incrementing an atomic epoch counter. The signalling context MUST NOT mutate buffer contents.
 - **FLS-006**: The discard operation MUST be performed by the sink on its next `write` invocation, by comparing the shared epoch against a sink-local copy. This eliminates the race between a flush issued on the Spirc event loop and a write in flight on the player thread.
+- **FLS-006a**: **[A-1.1]** The discard MUST also clear the resampler's own input accumulator and call `Resampler::reset`. Because AUD-008 resolved to a fixed-chunk resampler, up to one resampler chunk of the previous track is held *outside* the ring buffer. Clearing only the ring would leak roughly 23 ms of stale audio, exceeding the FLS-007 tolerance.
 - **FLS-007**: A maximum of one 20 ms frame of stale audio MAY survive a flush. This is an accepted tolerance.
 
 ### 3.5 Spotify Connect Session
@@ -161,14 +164,17 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 - **CON-002**: Exactly one Spirc session, one Connect device, and one voice channel are supported. `/speaker on` issued from a second guild MUST be rejected with an explicit message. Silent audio hijacking is a defect.
 - **CON-003**: Discord permits one voice connection per guild. This is a platform constraint, not an implementation choice.
 - **CON-004**: MSRV is Rust 1.85, imposed by librespot 0.8.0.
-- **CON-005**: `cmake` is required on Windows unconditionally, as `opus2` builds libopus from source on that platform. On Linux and macOS, `pkgconf` locates an installed libopus if present.
+- **CON-005**: **[A-1.1]** `cmake` and a C toolchain are required on **any** platform where libopus is not already installed, not only on Windows. `opus2` uses `pkgconf` to locate an existing libopus and falls back to a cmake source build when it finds none. On Windows that fallback is unconditional, since no system libopus exists. On Linux and macOS the fallback is equally unconditional on a host without `libopus-dev` (or the Homebrew `opus` formula) present, which the version 1.0 wording implied was not the case. Either satisfy the dependency (`libopus-dev`) or supply `cmake`; the Linux build fails outright with neither.
 - **CON-006**: WSL2 default NAT networking prevents mDNS advertisement reaching other devices on the local network. If WSL2 is used, mirrored networking mode MUST be enabled. Native Windows execution is recommended instead.
 - **CON-007**: Docker deployment on Linux requires `--network host` for mDNS advertisement to function.
 - **CON-008**: The Spotify client progress indicator will lead audible output by approximately one buffer depth. This is inherent and is not a defect.
 - **CON-009**: The `TrackChanged` event fires at track load, not at audible onset. `/nowplaying` will therefore be correct approximately one buffer depth early.
 - **CON-010**: Availability is bound to host power state. Sleep, hibernation, and reboot terminate both connections.
 - **CON-011**: Sustained upstream bandwidth equal to the configured voice channel bitrate is required for the duration of playback.
-- **CON-012**: A single rustls crypto provider MUST be installed process-wide at startup, before any other initialisation. librespot and serenity or songbird independently depend on rustls; divergent or absent providers cause a runtime panic.
+- **CON-012**: A single rustls crypto provider MUST be installed process-wide at startup, before any other initialisation. librespot and serenity or songbird independently depend on rustls; divergent or absent providers cause a runtime panic. **[A-1.1]** The resolved tree contains **two rustls majors**: 0.22 (reached through `tokio-tungstenite` and `hyper-proxy2`) and 0.23 (reached through `reqwest` and `hyper-rustls`). Only 0.23 has a process-wide provider registry; 0.22 selects its backend at compile time. Both resolve to a single `ring` 0.17, so `rustls::crypto::ring::default_provider().install_default()` satisfies the whole tree and keeps `aws-lc-rs` out of it. The nakatsu crate MUST depend on `rustls` 0.23 with `default-features = false` and the `ring` feature so that `rustls::crypto::ring` is nameable; the default `aws-lc-rs` feature MUST NOT be enabled.
+- **CON-013**: **[A-1.1]** librespot 0.8.0 defaults to `native-tls`. To satisfy CON-012 with one TLS stack rather than two, every librespot crate MUST select a rustls feature explicitly (`rustls-tls-webpki-roots`). This follows from the `default-features = false` already required by ARC-002.
+- **CON-014**: **[A-1.1]** songbird 0.6.0's `driver` feature fails to build unless exactly one of `tungstenite` or `tws` is also selected, and exactly one of `rustls` or `native`. With serenity the correct selection is `tungstenite` and `rustls`. This is enforced by `compile_error!` in songbird's build script, so it surfaces as a build failure rather than a runtime fault.
+- **CON-015**: **[A-1.1]** `Cargo.lock` MUST be committed and MUST pin `vergen` to 9.0.6. `vergen` 9.1.0 depends on `vergen-lib` 9.x while `librespot-core` 0.8.0's build script reaches `vergen` through `vergen-gitcl` 1.0.8, which still depends on `vergen-lib` 0.1.x. The two do not unify and `librespot-core`'s `build.rs` fails to compile. A fresh `cargo generate-lockfile` reintroduces the fault.
 
 ### 3.9 Legal and Security
 
@@ -196,14 +202,18 @@ Software engineers or code-generation systems implementing nakatsu in Rust.
 
 ### 3.12 Version Verification
 
-The following MUST be verified against pinned crate versions before implementation begins. Each is a blocking pre-implementation check.
+The following were blocking pre-implementation checks against the pinned crate versions.
 
-- **VER-001**: Whether librespot 0.8.0 supports internal resampling to 48000 Hz. Determines whether `rubato` is required (AUD-008).
-- **VER-002**: Whether a `Seeked` variant exists in librespot 0.8.0's `PlayerEvent` enumeration. If absent, seek MUST be detected by position discontinuity (FLS-002).
-- **VER-003**: The exact signatures of songbird 0.6.0's `play_only_input`, `RawAdapter::new`, and `Driver::set_bitrate`. These have changed across releases.
-- **VER-004**: Whether librespot 0.8.0 exposes track-level repeat separately from context repeat. If it does not, `/repeat` covers context repeat only and MUST be documented as such.
-- **VER-005**: Whether songbird 0.6.0's DAVE support (via the `davey` dependency) is opt-in or negotiated by default, and whether it affects the raw PCM input path.
-- **VER-006**: Which serenity version songbird 0.6.0's feature flags target.
+**[A-1.1] All six are RESOLVED.** The evidence, the reference API signatures, and three incidental findings are recorded in `spec-verification-nakatsu.md`, which discharges Section 10 item 2. Outcomes:
+
+| ID | Question | Outcome |
+|---|---|---|
+| **VER-001** | Whether librespot 0.8.0 supports internal resampling to 48000 Hz. Determines whether `rubato` is required (AUD-008). | **No.** No `sample_rate` config, no `SampleRate` enum, no resampler source file; `SAMPLE_RATE` is hardcoded to 44100 and other rates are rejected by the decoder. `rubato` is mandatory. |
+| **VER-002** | Whether a `Seeked` variant exists in librespot 0.8.0's `PlayerEvent` enumeration. If absent, seek MUST be detected by position discontinuity (FLS-002). | **Present.** `Seeked { play_request_id, track_id, position_ms }`. No heuristic needed. |
+| **VER-003** | The exact signatures of songbird 0.6.0's `play_only_input`, `RawAdapter::new`, and `Driver::set_bitrate`. These have changed across releases. | **Confirmed, with one break.** `play_only_input` and `RawAdapter::new` are unchanged from 0.5.0. `Bitrate` is now re-exported from `opus2`, so `Bitrate::BitsPerSecond(i32)` has become **`Bitrate::Bits(i32)`**. songbird's changelog does not list this. |
+| **VER-004** | Whether librespot 0.8.0 exposes track-level repeat separately from context repeat. If it does not, `/repeat` covers context repeat only and MUST be documented as such. | **Exposed separately.** `Spirc::repeat(bool)` and `Spirc::repeat_track(bool)`, with `PlayerEvent::RepeatChanged { context, track }`. `/repeat` gains a third state; see 4.1.2. |
+| **VER-005** | Whether songbird 0.6.0's DAVE support (via the `davey` dependency) is opt-in or negotiated by default, and whether it affects the raw PCM input path. | **Mandatory, not opt-in.** DAVE has been required for all Discord voice connections since 2026. It is transport-layer encryption below the input path and does not affect raw PCM. No action. |
+| **VER-006** | Which serenity version songbird 0.6.0's feature flags target. | **`^0.12.0`**, with the `voice` and `gateway` features. 0.12.5 is compatible. |
 
 ## 4. Interfaces & Data Contracts
 
@@ -227,8 +237,18 @@ All commands are guild-scoped. All replies to failed preconditions are ephemeral
 | `/next` | none | `Spirc::next` | Steal |
 | `/prev` | none | `Spirc::prev` | Steal |
 | `/volume` | `level: integer 0-100` | `Spirc::set_volume` | Steal |
-| `/shuffle` | `state: on \| off` | `SpircCommand::Shuffle(bool)` | Steal |
-| `/repeat` | `state: on \| off` | `SpircCommand::Repeat(bool)` | Steal |
+| `/shuffle` | `state: on \| off` | `Spirc::shuffle(bool)` | Steal |
+| `/repeat` | `state: off \| context \| track` | `Spirc::repeat(bool)`, `Spirc::repeat_track(bool)` | Steal |
+
+**[A-1.1]** Two corrections to this table. First, shuffle and repeat are plain `Spirc` methods in librespot 0.8.0; there is no `SpircCommand::Shuffle` or `SpircCommand::Repeat` to send. Second, `/repeat` takes three states rather than two, because VER-004 resolved in favour of track repeat being separately available:
+
+| `/repeat` state | Calls |
+|---|---|
+| `off` | `repeat(false)` then `repeat_track(false)` |
+| `context` | `repeat(true)` |
+| `track` | `repeat_track(true)` |
+
+The version 1.0 fallback wording, "if it does not, `/repeat` covers context repeat only and MUST be documented as such", is void.
 
 #### 4.1.3 Information
 
@@ -250,6 +270,8 @@ spirc_volume = (level * u16::MAX) / 100
 ```
 
 Where `level` is the integer 0 to 100 supplied to `/volume`. The result is passed to `Spirc::set_volume(u16)`.
+
+**[A-1.1]** This is integer division and it **truncates**. `/volume 45` therefore yields `2949075 / 100 = 29490`, not the `29491` asserted by the comment in Section 9.5, which is the rounded value. Version 1.0 contradicted itself between these two sections. The formula above is normative and the Section 9.5 comment has been corrected. The discrepancy is one part in 65535 of full scale and is inaudible; the point of fixing it is that the two statements must agree, so a test can assert one of them. The `u32` intermediate is required: `level * u16::MAX` overflows `u16` for any `level` above 1.
 
 ### 4.3 Ring Buffer Contract
 
@@ -273,9 +295,13 @@ pub struct Ring {
 
 **Writer contract (`Sink::write`, librespot player thread):**
 
-1. Load `epoch` with `Ordering::Acquire`. If it differs from the sink-local copy, lock and clear the buffer, then update the local copy.
-2. Resample to 48000 Hz if VER-001 determines that librespot does not do so.
+1. Load `epoch` with `Ordering::Acquire`. If it differs from the sink-local copy, lock and clear the buffer, then update the local copy. **[A-1.1]** On this branch, also clear the resampler's input accumulator and call `Resampler::reset` (FLS-006a).
+2. Resample 44100 Hz to 48000 Hz. **[A-1.1]** Unconditional; VER-001 resolved that librespot does not.
 3. Append samples. If capacity is exhausted, wait on `space_available` with a timeout, honouring the cancellation token.
+
+**[A-1.1]** Steps 1 and 2 have to be separable, because the epoch comparison in step 1 also gates the resampler reset. Folding the comparison inside the buffer-append call leaves the sink unable to observe that a flush occurred. In the implementation this is two methods, `Ring::begin_write` (compare, clear, report) and `Ring::write_blocking` (append), not one.
+
+**[A-1.1]** librespot delivers packets of variable length while a fixed-chunk resampler consumes a constant number of input frames per call. The sink MUST therefore hold a deinterleaved accumulator across `write` invocations, drain it in whole resampler chunks, and retain the tail. rubato operates on deinterleaved `Vec<Vec<f32>>`, so the sink also owns the deinterleave and re-interleave.
 
 **Consumer contract:**
 
@@ -314,22 +340,31 @@ Transitions:
 
 ```rust
 pub struct NowPlaying {
-    track_id:        Option<SpotifyId>,
+    // [A-1.1] SpotifyUri, not SpotifyId: player events carry the former.
+    track_id:        Option<SpotifyUri>,
     title:           Option<String>,
     artists:         Vec<String>,
     album:           Option<String>,
-    cover_id:        Option<String>,
+    // [A-1.1] A complete URL, not an identifier. See below.
+    cover_url:       Option<String>,
     duration_ms:     Option<u32>,
     /// Position as reported at the moment of the last event.
     last_position_ms: u32,
     /// Instant at which last_position_ms was reported.
-    position_at:     Instant,
+    /// [A-1.1] Option, so the struct has a Default before the first event arrives.
+    position_at:     Option<Instant>,
     playing:         bool,
     activated:       bool,
     shuffle:         bool,
-    repeat:          bool,
+    // [A-1.1] Split, per VER-004.
+    repeat_context:  bool,
+    repeat_track:    bool,
 }
 ```
+
+**[A-1.1]** Every field is populated from `PlayerEvent`, with no separate metadata fetch: `TrackChanged` carries a `Box<AudioItem>` holding name, duration, covers, and a `UniqueFields` variant supplying artists and album for tracks, episodes, and local files alike. This makes the Section 7.2 claim about `librespot-metadata` even stronger than stated; the crate is needed only to *name* the `AudioItem` types, never to perform a lookup.
+
+**[A-1.1]** `activated` has no dedicated event behind it. librespot 0.8.0 emits no activation or deactivation event, so ACT-004 is satisfied by deriving the flag from `PlayerEvent::SessionConnected` and `PlayerEvent::SessionDisconnected`. The latter is also the LIF-001 `TRANSFERRED` trigger, so one event drives both.
 
 Live position derivation:
 
@@ -338,13 +373,9 @@ if playing:  last_position_ms + position_at.elapsed().as_millis()
 if paused:   last_position_ms
 ```
 
-Cover art URL construction:
+Cover art URL:
 
-```
-https://i.scdn.co/image/{cover_id}
-```
-
-This URL is publicly accessible and is used directly as a Discord embed thumbnail. No image upload occurs.
+**[A-1.1]** No construction is required. `AudioItem.covers` is a `Vec<CoverImage>` and `CoverImage.url` is already a complete URL, so the `https://i.scdn.co/image/{cover_id}` template of version 1.0 is unnecessary and is not used. librespot derives the base from the session's own `image-url` user attribute, which is more robust than hardcoding the CDN host. The URL is publicly accessible and is used directly as a Discord embed thumbnail. No image upload occurs.
 
 ### 4.6 Configuration Schema
 
@@ -466,9 +497,9 @@ Checks execute in order. The first failure aborts with an ephemeral reply.
 ### 6.2 Frameworks
 
 - Built-in `cargo test` with `#[test]` and `#[tokio::test]`.
-- `tokio::time::pause` and `advance` for deterministic timer testing without wall-clock delay.
+- `tokio::time::pause` for deterministic timer testing without wall-clock delay. **[A-1.1]** Prefer `tokio::time::sleep` under a paused clock over `tokio::time::advance`. Under `start_paused`, `sleep` auto-advances to each next timer and lets the task under test be polled between them; `advance` fires only the timers already registered at that instant, so a task that re-arms its interval each iteration is observed to tick exactly once. This produced a false test failure during implementation.
 - `proptest` for ring buffer invariants under randomised write and drain interleavings.
-- `criterion` for sink write path throughput, if AUD-008 requires `rubato`.
+- **[A-1.1] Descoped by the operator:** `criterion` benchmarking of the sink write path. AUD-008 did resolve in favour of `rubato`, so the version 1.0 precondition is met, but no throughput problem has been observed. Reinstate if the Section 6.7 real-time budget is ever missed.
 
 ### 6.3 Test Doubles
 
@@ -486,7 +517,7 @@ GitHub Actions matrix across `windows-latest`, `ubuntu-latest`, and `macos-lates
 
 ### 6.6 Coverage Requirements
 
-Minimum 80 percent line coverage on the ring buffer, epoch flush, drain handoff, timer, and activation policy modules. No coverage threshold is imposed on serenity command handler boilerplate.
+**[A-1.1] Descoped by the operator.** The version 1.0 requirement was a minimum of 80 percent line coverage on the ring buffer, epoch flush, drain handoff, timer, and activation policy modules, with no threshold on serenity command handler boilerplate. No enforced coverage gate is wired into CI. Those modules remain the ones that must carry meaningful tests, and Section 6.1 still governs what is tested; what is dropped is the numeric threshold and the tooling to measure it. Section 10 item 5 is amended accordingly.
 
 ### 6.7 Performance Testing
 
@@ -561,7 +592,7 @@ A 20 ms interval that runs unconditionally would consume CPU continuously even w
 - **EXT-001**: **Spotify Connect infrastructure** - Provides device registration, control-plane state synchronisation, and encrypted audio delivery. Integration via reverse-engineered protocol client. Not an officially supported integration.
 - **EXT-002**: **Discord Gateway** - WebSocket connection for guild events, voice state updates, and slash command interactions. Requires the `GUILD_VOICE_STATES` intent.
 - **EXT-003**: **Discord Voice Gateway and RTP endpoint** - Outbound WebSocket and UDP for encrypted Opus transmission.
-- **EXT-004**: **Spotify image CDN** - Public, unauthenticated retrieval of cover art by identifier. Used only as an embed thumbnail URL.
+- **EXT-004**: **Spotify image CDN** - Public, unauthenticated retrieval of cover art. **[A-1.1]** The complete URL arrives inside `AudioItem.covers`; nakatsu neither constructs it nor fetches it, and passes it to Discord as an embed thumbnail URL only.
 
 ### Third-Party Services
 
@@ -579,13 +610,13 @@ A 20 ms interval that runs unconditionally would consume CPU continuously even w
 
 ### Data Dependencies
 
-- **DAT-001**: **Spotify track metadata** - Retrieved over the authenticated librespot session. Provides title, artist, album, duration, and cover identifier.
+- **DAT-001**: **Spotify track metadata** - Retrieved over the authenticated librespot session. Provides title, artist, album, duration, and cover URL. **[A-1.1]** Delivered unprompted in `PlayerEvent::TrackChanged`; no request is issued.
 - **DAT-002**: **Cached credential blob** - Written after zeroconf pairing when `remote_visibility = true`. Long-lived credential material.
 
 ### Technology Platform Dependencies
 
 - **PLT-001**: **Rust toolchain, minimum 1.85** - Imposed by librespot 0.8.0.
-- **PLT-002**: **C toolchain and `cmake`** - Required on Windows unconditionally for libopus compilation. On Linux and macOS, `pkgconf` locates an installed libopus if present.
+- **PLT-002**: **C toolchain and `cmake`** - **[A-1.1]** Required on any platform lacking an installed libopus, not only Windows. `opus2` locates libopus through `pkgconf` and otherwise builds it from source with cmake. On Windows there is no system libopus, so the source build is unavoidable. On Linux and macOS, install `libopus-dev` (or Homebrew `opus`) to skip it, or provide `cmake`. See CON-005.
 - **PLT-003**: **Single process-wide rustls crypto provider** - Both the Spotify and Discord stacks depend on rustls. A provider must be installed before any other initialisation.
 - **PLT-004**: **Pure-Rust mDNS implementation** - Selected in preference to platform service discovery, to avoid Avahi and Bonjour system dependencies.
 
@@ -593,13 +624,22 @@ A 20 ms interval that runs unconditionally would consume CPU continuously even w
 
 Recorded as architectural constraints because the API surfaces referenced throughout this specification are version-specific.
 
-| Crate | Version | Note |
-|---|---|---|
-| `librespot-*` | 0.8.0 | Sets MSRV 1.85. Provides `Spirc::set_volume`, `Spirc::activate`, `SpircCommand::Load` |
-| `songbird` | 0.6.0 | Uses `opus2`, introducing PLT-002. Depends on `davey` for DAVE |
-| `serenity` | 0.12.5 | Compatibility with songbird 0.6.0 requires confirmation, see VER-006 |
-| `rubato` | 0.16 | Required only if VER-001 determines librespot does not resample internally |
-| `tokio` | 1.x | Features: `macros`, `rt-multi-thread`, `sync`, `time` |
+**[A-1.1]** Revised to the versions and features that actually resolve and build.
+
+| Crate | Version | Required features | Note |
+|---|---|---|---|
+| `librespot-core` | 0.8.0 | `default-features = false`, `rustls-tls-webpki-roots` | Sets MSRV 1.85. Defaults to `native-tls`, hence CON-013 |
+| `librespot-playback` | 0.8.0 | `default-features = false`, `rustls-tls-webpki-roots` | **Defaults include `rodio-backend`.** Disabling defaults is what satisfies ARC-002 |
+| `librespot-connect` | 0.8.0 | `default-features = false`, `rustls-tls-webpki-roots` | Provides `Spirc::activate`, `set_volume`, `shuffle`, `repeat`, `repeat_track` |
+| `librespot-discovery` | 0.8.0 | `default-features = false`, `rustls-tls-webpki-roots`, `with-libmdns` | **[A-1.1] Absent from version 1.0.** Zeroconf lives in its own crate, not in `librespot-core`. SPT-002 is satisfied here |
+| `librespot-metadata` | 0.8.0 | `default-features = false`, `rustls-tls-webpki-roots` | Needed only to name `AudioItem` and `UniqueFields`. No lookup is performed |
+| `songbird` | 0.6.0 | `driver`, `gateway`, `serenity`, `rustls`, `tungstenite` | `tungstenite` and `rustls` are mandatory alongside `driver`, see CON-014. Uses `opus2` (PLT-002) and `davey` (DAVE, VER-005) |
+| `serenity` | 0.12.5 | `client`, `gateway`, `model`, `builder`, `cache`, `http`, `utils`, `voice`, `rustls_backend` | Confirmed compatible with songbird 0.6.0 by VER-006 |
+| `rubato` | 0.16 | default | **Mandatory**, per VER-001. songbird 0.6.0 depends on the same 0.16, so GUD-005 yields exactly one copy in the tree |
+| `rustls` | 0.23 | `default-features = false`, `ring`, `std`, `tls12`, `logging` | Direct dependency solely so `rustls::crypto::ring` is nameable for CON-012 |
+| `tokio` | 1.x | `macros`, `rt-multi-thread`, `sync`, `time`, `signal` | **[A-1.1]** `signal` added: LIF-008 shutdown is driven by `ctrl_c` |
+| `tokio-util` | 0.7 | default | Cancellation plumbing for AUD-004 |
+| `vergen` | **pinned 9.0.6** | transitive | Not a direct dependency. Must be held back in `Cargo.lock`; see CON-015 |
 
 ### Compliance Dependencies
 
@@ -609,6 +649,14 @@ Recorded as architectural constraints because the API surfaces referenced throug
 ## 9. Examples & Edge Cases
 
 ### 9.1 Sink write with epoch discard
+
+**[A-1.1]** The listing below is version 1.0's, retained because it states the intent clearly. Three things about it are not implementable against librespot 0.8.0 and rubato 0.16:
+
+1. `resample_if_required` is unconditional in practice (VER-001), and a fixed-chunk resampler cannot be a pure function of one packet. It needs an accumulator that lives across calls, so the loop is "drain the accumulator in whole chunks and keep the tail", not "resample this packet".
+2. The epoch branch must also clear that accumulator and `reset()` the resampler (FLS-006a). As written it clears only the ring.
+3. Appending one sample at a time under the lock is correct but needlessly slow; fill the available room in one extend, then wait.
+
+`packet.samples()` returns `Result<&[f64], AudioPacketError>`, whose error does not convert into `SinkError` on its own, so the `?` shown here needs an explicit `map_err`.
 
 ```rust
 impl Sink for DiscordSink {
@@ -734,7 +782,8 @@ async fn dispatch(
 ```rust
 // /volume 45
 let level: u8 = 45;
-let spirc_volume = ((level as u32 * u16::MAX as u32) / 100) as u16; // 29491
+// [A-1.1] 29490, not 29491: integer division truncates. See 4.2.
+let spirc_volume = ((level as u32 * u16::MAX as u32) / 100) as u16; // 29490
 spirc.set_volume(spirc_volume)?;
 // Songbird track volume remains 1.0, permanently (AUD-010).
 ```
@@ -745,7 +794,10 @@ spirc.set_volume(spirc_volume)?;
 // Order is significant (PAT-003).
 let call = manager.join(guild_id, target_channel).await?;
 let mut driver = call.lock().await;
-driver.set_bitrate(Bitrate::BitsPerSecond(channel.bitrate as i32));
+// [A-1.1] songbird 0.6.0 re-exports opus2's Bitrate: `Bits`, not `BitsPerSecond` (VER-003).
+// `GuildChannel::bitrate` is `Option<u32>`; Discord's default for a channel reporting
+// none is 64000 bits/second.
+driver.set_bitrate(Bitrate::Bits(channel.bitrate.map(|b| b as i32).unwrap_or(64_000)));
 
 hub.ring.flush();                       // FLS-003
 hub.voice_tx.send(true)?;               // transfer role BEFORE constructing
@@ -780,13 +832,13 @@ handle.add_event(Event::Track(TrackEvent::Error), ErrorHandler)?;
 Compliance requires all of the following.
 
 1. All acceptance criteria AC-001 through AC-038 pass.
-2. All six version verifications VER-001 through VER-006 are resolved and documented in the repository before implementation begins.
+2. All six version verifications VER-001 through VER-006 are resolved and documented in the repository before implementation begins. **[A-1.1] Satisfied** by `spec-verification-nakatsu.md`.
 3. `cargo build --release` succeeds on Windows, macOS, and Linux from a clean checkout, with documented prerequisites.
 4. `cargo clippy -- -D warnings` and `cargo fmt --check` pass.
-5. Coverage thresholds in Section 6.6 are met.
+5. ~~Coverage thresholds in Section 6.6 are met.~~ **[A-1.1] Withdrawn** with the Section 6.6 descope. The modules named there must still carry tests; no numeric threshold is enforced.
 6. No Spotify Web API call exists anywhere in the codebase.
 7. No Spotify client ID, client secret, or redirect URI exists in configuration or source.
-8. Grep confirms no operating-system audio backend is initialised.
+8. Grep confirms no operating-system audio backend is initialised, **[A-1.1]** and `cargo tree` confirms none is even present in the dependency graph. The graph check is the stronger of the two, because `rodio-backend` is a librespot default feature and would be linked in without any call site in nakatsu's own source (ARC-002).
 9. The cache directory is created with owner-only permissions on all supported platforms.
 10. Static inspection confirms `Ok(0)` is unreachable in the Voice Reader's `read`.
 11. Static inspection confirms drain role restoration occurs only in `Drop`.
@@ -798,6 +850,7 @@ Compliance requires all of the following.
 
 | Resource | URL |
 |---|---|
+| **Companion: pinned-library verification** | `docs/spec-verification-nakatsu.md` |
 | librespot repository | https://github.com/librespot-org/librespot |
 | librespot-connect API documentation | https://docs.rs/librespot-connect |
 | librespot-playback API documentation | https://docs.rs/librespot-playback |
@@ -808,3 +861,52 @@ Compliance requires all of the following.
 | rubato API documentation | https://docs.rs/rubato |
 | Reference implementation of the same architecture, game host | https://github.com/matkhl/FH6-Spotify-Radio |
 | librespot C-ABI wrapper, illustrating in-process PCM extraction | https://github.com/matkhl/librespotclib |
+
+## 12. Amendment Log
+
+### Version 1.1 - 2026-08-25
+
+Amendments made after inspecting the pinned crate sources and compiling the first working
+build against them. Each marked **[A-1.1]** in place. Nothing in nakatsu's purpose, scope, or
+acceptance criteria changed; these are corrections of fact and two scope reductions the
+operator requested.
+
+**Resolved by verification** (evidence in `spec-verification-nakatsu.md`)
+
+| Clause | Change |
+|---|---|
+| 3.12 | All six VER checks resolved. Section 10 item 2 satisfied |
+| AUD-008 | `rubato` is mandatory, not conditional. VER-001 found no resampling in librespot 0.8.0 at all |
+| 4.1.2 | `/repeat` is three-state `off \| context \| track`. VER-004 found `repeat_track` available |
+
+**Corrections of fact in version 1.0**
+
+| Clause | Change |
+|---|---|
+| 4.2 and 9.5 | The spec contradicted itself. `(45 * 65535) / 100` truncates to 29490; 9.5's comment said 29491. The 4.2 formula is normative |
+| 4.1.2 | `SpircCommand::Shuffle` and `SpircCommand::Repeat` do not exist. They are `Spirc` methods |
+| 4.5 | `track_id` is `SpotifyUri`, not `SpotifyId`; `cover_id` is a full `cover_url` needing no construction; `repeat` splits in two; `position_at` is an `Option` |
+| AUD-006 | `AudioFormat::F32` cannot be "requested". `Player::new` never sees a format. The custom sink owns the choice |
+| CON-005, PLT-002 | cmake is needed on any host lacking libopus, not only Windows. A bare Linux host fails the build |
+| 9.6 | `Bitrate::BitsPerSecond` became `Bitrate::Bits` in songbird 0.6.0, and `GuildChannel::bitrate` is an `Option<u32>` |
+| 8, pinned versions | `librespot-discovery` was missing entirely; zeroconf is not in `librespot-core`. Table rebuilt with the features that actually build |
+
+**Newly discovered constraints**
+
+| Clause | Change |
+|---|---|
+| FLS-006a | Flush must also reset the resampler's accumulator, which holds ~23 ms of stale audio outside the ring |
+| ARC-002 | `default-features = false` is mandatory on librespot crates: `rodio-backend` is a *default* feature |
+| CON-012 | Two rustls majors resolve (0.22 and 0.23), both on `ring`. Install `rustls::crypto::ring`, keep `aws-lc-rs` out |
+| CON-013 | librespot defaults to `native-tls`; rustls must be selected explicitly |
+| CON-014 | songbird's `driver` feature requires exactly one of `tungstenite`/`tws` and one of `rustls`/`native` |
+| CON-015 | `vergen` must be pinned to 9.0.6 in a committed `Cargo.lock`, or `librespot-core`'s build script fails |
+| 4.3 | The writer contract is two separable steps, because the epoch comparison gates the resampler reset as well as the buffer clear |
+| 6.2 | Use `tokio::time::sleep` under a paused clock, not `advance`, or a re-arming interval is observed to tick once |
+
+**Scope reductions requested by the operator**
+
+| Clause | Change |
+|---|---|
+| 6.2 | `criterion` benchmarking descoped. Reinstate if the 6.7 real-time budget is missed |
+| 6.6, 10.5 | The 80 percent coverage threshold and its tooling are descoped. The named modules still require tests |
