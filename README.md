@@ -66,15 +66,18 @@ drain role, not a start operation.
 
 ## Project status
 
-**Milestones 1 and 2 of 4 are complete.** The audio path works end to end, the bot joins and
-leaves a voice channel, and the full command surface except `/forget` is built. What is left
-is lifecycle: idle timers, session recovery after sleep, and clean shutdown.
+**Milestones 1 through 3 of 4 are complete.** The audio path, the full command surface, the
+three idle timers, session recovery, and clean shutdown are all built. What is left is
+integration tests and CI.
+
+None of it has been run against a live Spotify account or a live Discord gateway. Every claim
+below rests on the compiler and 40 unit tests.
 
 | Milestone | Contents | Status |
 |---|---|---|
 | 1 | Config, rustls provider, zeroconf pairing, ring buffer, sink, Null Pacer, `/speaker on`, `/speaker off` | Done |
 | 2 | Transport commands, activation policy, `/nowplaying`, `/status` | Done |
-| 3 | Idle timers, session supervisor, `/forget`, clean shutdown | Not started |
+| 3 | Idle timers, session supervisor, `/forget`, clean shutdown | Done |
 | 4 | Integration tests, CI matrix | Not started |
 
 If you run it today you get a working Spotify Connect speaker in Discord. You control playback
@@ -240,11 +243,6 @@ Implemented now:
 | `/repeat <off\|context\|track>` | Repeat state. Three-state, because librespot exposes track repeat separately from context repeat |
 | `/nowplaying` | Title, artist, album, duration, cover art |
 | `/status` | Voice state, activation state, buffer occupancy, armed idle timer |
-
-Specified and coming in Milestone 3:
-
-| Command | Behaviour |
-|---|---|
 | `/forget` | Deletes the cached credential blob and rebuilds the session |
 
 Every transport command carries an activation policy. If nakatsu is not the device Spotify is
@@ -252,7 +250,19 @@ currently pointed at, `/pause`, `/next`, `/prev`, `/volume`, `/shuffle`, and `/r
 over the session and say so; `/play` refuses instead, because taking over would yank audio off
 whichever device is actually playing. No transport command ever fails silently.
 
-`/status` reports the armed idle timer as `none` until Milestone 3 builds the timers.
+nakatsu releases the voice channel on its own once nobody is listening. Three timers run
+independently, and whichever expires first disconnects; the Spotify device stays visible
+either way.
+
+| Timer | Condition | Default |
+|---|---|---|
+| `EMPTY_CHANNEL` | No non-bot member in the bound channel | 60 s |
+| `PAUSED` | Playback paused, stopped, or never started | 300 s |
+| `TRANSFERRED` | Playback moved to another Connect device | 10 s |
+
+All three are configurable under `[timers]`. `/status` names the armed one and its remaining
+time. If the host sleeps, the Spotify session is rebuilt automatically with backoff and the
+voice connection is restored.
 
 Nothing is ever posted to a channel automatically. Track changes produce no messages.
 
