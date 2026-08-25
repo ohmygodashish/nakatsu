@@ -1,0 +1,54 @@
+[package]
+name         = "nakatsu"
+version      = "0.1.0"
+edition      = "2021"
+rust-version = "1.85"            # CON-004, imposed by librespot 0.8.0
+license      = "MIT"
+description  = "Spotify Connect receiver as a Discord voice output device"
+
+[dependencies]
+# --- Spotify -----------------------------------------------------------------
+# default-features = false on every librespot crate is load-bearing:
+#   * it drops `rodio-backend`, which is ON by default, satisfying ARC-002
+#   * it drops `native-tls` in favour of rustls, so librespot and serenity/songbird
+#     share one TLS stack and one crypto provider (CON-012)
+librespot-core = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-playback = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-metadata = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }  # AudioItem only, no Web API
+librespot-connect = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-discovery = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots", "with-libmdns"] }  # SPT-002
+
+# --- Discord -----------------------------------------------------------------
+serenity = { version = "0.12", default-features = false, features = [
+    "builder", "cache", "client", "gateway", "http", "model", "utils", "voice", "rustls_backend",
+] }
+songbird = { version = "0.6", default-features = false, features = ["driver", "gateway", "serenity", "rustls", "tungstenite"] }  # tungstenite: required by `driver`, and the one recommended with serenity
+
+# --- Runtime -----------------------------------------------------------------
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+tokio-util = "0.7"               # CancellationToken (AUD-004)
+futures-util = "0.3"
+
+# --- Audio -------------------------------------------------------------------
+rubato = "0.16"                  # VER-001: librespot does not resample. GUD-005: songbird 0.6 also uses 0.16.
+
+# --- Support -----------------------------------------------------------------
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+proptest = "1"
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+lto = "thin"
+
+# Cargo.lock is committed (binary crate) and pins `vergen` to 9.0.6.
+# vergen 9.1.0 uses vergen-lib 9.x while librespot-core 0.8.0's build script goes
+# through vergen-gitcl 1.0.8, which still uses vergen-lib 0.1.x. The two do not
+# unify and librespot-core's build.rs fails to compile. Do not bump vergen past
+# 9.0.6 until vergen-gitcl 1.x catches up.
