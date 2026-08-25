@@ -1,0 +1,24 @@
+# Copy to nakatsu.toml and fill in. nakatsu.toml is gitignored (SEC-003).
+# The Discord bot token is the only secret nakatsu needs (SEC-002).
+
+[discord]
+token    = "PASTE_YOUR_BOT_TOKEN"
+guild_id = 000000000000000000       # the one guild nakatsu serves (CON-002)
+
+[spotify]
+device_name       = "nakatsu"       # shown in the Spotify device list
+device_type       = "speaker"       # icon only: speaker, computer, smartphone, tv, avr, ...
+initial_volume    = 100             # 0-100
+remote_visibility = true            # false disables credential caching (SPT-004)
+cache_dir         = "./cache"       # created with owner-only permissions (SEC-001)
+
+[audio]
+buffer_depth_ms = 300               # AUD-002. Lower = tighter sync, less jitter margin.
+
+[timers]
+empty_channel_secs = 60
+paused_secs        = 300
+transferred_secs   = 10
+
+[text]
+# notify_channel_id = 000000000000000000   # optional; receives the "selected but not bound" notice
