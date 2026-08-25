@@ -211,8 +211,6 @@ Spotify's own zeroconf handshake, and nakatsu only ever sees a derived credentia
 
 ## Commands
 
-Implemented now:
-
 | Command | Behaviour |
 |---|---|
 | `/speaker on` | Binds audio output to the voice channel you are currently in |
@@ -265,41 +263,33 @@ Nothing is ever posted to a channel automatically. Track changes produce no mess
 
 Read this section in full before deciding to run nakatsu.
 
-**Spotify Premium is mandatory.** Connect playback through librespot does not function on Free
+* **Spotify Premium is mandatory.** Connect playback through librespot does not function on Free
 accounts. This is not a limitation nakatsu can work around.
 
-**nakatsu contravenes the Spotify Terms of Service, in two distinct ways.** It uses librespot,
+* **nakatsu contravenes the Spotify Terms of Service, in two distinct ways.** It uses librespot,
 a reverse-engineered client rather than an officially sanctioned one. And it rebroadcasts
 audio to listeners other than the account holder. Either alone is a violation; together they
 are not a grey area.
 
-**Account suspension is a possible consequence.** Spotify can and does terminate accounts for
+* **Account suspension is a possible consequence.** Spotify can and does terminate accounts for
 Terms of Service violations. Nobody involved in this project can tell you how likely that is
 for your account, and there is no appeal process worth relying on. If losing your Spotify
 account, its playlists, and its listening history would genuinely hurt, do not run this.
 
-**Mitigation is restriction to private use.** nakatsu must not be publicly listed, submitted
+* **Mitigation is restriction to private use.** nakatsu must not be publicly listed, submitted
 for Discord bot verification, distributed as a hosted service, or operated for anyone beyond
 you and a small number of people you know. Keeping **Public Bot** off in Section B.2 is the
 concrete enforcement of this. The project is deliberately single-guild for the same reason.
 
-Discord's own Developer Terms of Service present no specific conflict. Standard bot operation
+   * Discord's own Developer Terms of Service present no specific conflict. Standard bot operation
 is all that is involved on that side.
 
-**Secrets and their handling** are documented in [SECURITY.md](SECURITY.md): the bot token,
+* **Secrets and their handling** are documented in [SECURITY.md](SECURITY.md): the bot token,
 the Spotify credential cache, how to revoke either, and how to report a vulnerability
 privately. Read it before your first run, and re-read the "Do not publish this bot" section
 before you ever consider sharing an invite link.
 
-You are the operator. This is your decision and your risk.
-
-## Documentation
-
-| Document | Contents |
-|---|---|
-| [`docs/setup-discord.md`](docs/setup-discord.md) | Step-by-step Discord Developer Portal walkthrough: creating the application, generating the token, install contexts, scopes, permission bitfields, and channel overrides |
-| [`docs/spec-architecture.md`](docs/spec-architecture.md) | The full architecture specification: requirements, constraints, interfaces, acceptance criteria, and the rationale behind each design decision |
-| [`docs/spec-verification.md`](docs/spec-verification.md) | What the pinned libraries actually provide, verified against their sources, plus the findings that only surfaced at build time |
+**You are the operator. This is your decision and your risk.**
 
 ## License
 
