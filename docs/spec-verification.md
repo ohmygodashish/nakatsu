@@ -1,6 +1,6 @@
 ---
 title: nakatsu - Version Verification of Pinned Library APIs
-version: 1.0
+version: 1.1
 date_created: 2026-08-25
 last_updated: 2026-08-25
 owner: Project owner (self-hosted, single operator)
@@ -225,11 +225,12 @@ Discovery::builder(device_id, client_id)
     .launch() -> Result<Discovery, Error>     // Discovery: Stream<Item = Credentials>
 ```
 
-## Findings that emerged only at build time
+## Findings that emerged only from building and running the code
 
 These are not API questions and could not have been answered by reading documentation. They
-are recorded here because each one blocks the build outright, and because the next person to
-resolve a dependency tree for this project will hit them again.
+are recorded here because the next person to resolve a dependency tree for this project will
+hit them again. The first five block the build outright. The last one, added in version 1.1,
+is worse: it blocks nothing, compiles clean, and fails silently at run time.
 
 ### The dependency graph carries an audio backend by default
 
@@ -273,6 +274,33 @@ expresses this, so a fresh `cargo generate-lockfile` reintroduces the fault.
 `songbird/build.rs` emits `compile_error!` unless exactly one of `tungstenite` / `tws` and
 exactly one of `rustls` / `native` accompanies `driver`. With serenity the pairing is
 `tungstenite` and `rustls`.
+
+### songbird cannot decode its own `RawAdapter` output without symphonia's `pcm` feature
+
+Recorded here in version 1.1, after it was found by running the built binary rather than by
+reading an API.
+
+`songbird::input::RawAdapter` wraps the raw PCM stream in a header declaring
+`CODEC_TYPE_PCM_F32LE`. That decoder ships in symphonia's **`pcm` feature, which is a default
+feature** — and nothing in this dependency graph enables it. songbird declares symphonia with
+`default-features = false`, and the only other consumer, `librespot-playback`, asks for
+`flac`, `mp3`, `ogg` and `vorbis`. Feature unification therefore produces a symphonia with no
+PCM decoder in it.
+
+Nothing about this is visible at compile time, and it raises no error at run time either. The
+probe identifies the format, the decoder lookup fails, songbird drops the track,
+`VoiceReader::drop` hands the drain role back to the Null Pacer, and nakatsu sits in the voice
+channel emitting nothing.
+
+The fix is a direct dependency that is never imported:
+
+```toml
+symphonia = { version = "0.5", default-features = false, features = ["pcm"] }
+```
+
+Covered by the `songbird_can_decode_the_voice_reader_stream` regression test, which calls
+`make_playable` against `codecs::get_codec_registry()` and `codecs::get_probe()`. The
+architecture spec is amended in version 1.3, CON-016.
 
 ### libopus is required on every platform, not just Windows
 
