@@ -648,7 +648,10 @@ mod tests {
             ..a_status()
         });
         assert!(stalled.contains("<#42>"), "still in the channel: {stalled}");
-        assert!(!stalled.contains("bound to"), "must not claim health: {stalled}");
+        assert!(
+            !stalled.contains("bound to"),
+            "must not claim health: {stalled}"
+        );
 
         let orphaned = status_text(&Status {
             channel: None,

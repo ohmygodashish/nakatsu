@@ -161,7 +161,11 @@ pub fn forget(cfg: &Config) -> Result<()> {
 /// pairing: the operator selects nakatsu in a Spotify client on the same network and no
 /// credential is ever typed into nakatsu (SPT-001, AC-002).
 ///
-/// The returned `Discovery` stream is kept alive by the caller so re-pairing stays possible.
+/// The advertisement lives exactly as long as this call. `Discovery` is dropped the moment
+/// a credential arrives, so nakatsu is on mDNS only while it is waiting to be paired; from
+/// then on it is visible through the authenticated session instead. Re-pairing therefore
+/// means `/forget`, which deletes the blob and shuts Spirc down so the supervisor's rebuild
+/// lands back here with nothing to resume from.
 pub async fn obtain_credentials(
     cfg: &Config,
     session_cfg: &SessionConfig,
