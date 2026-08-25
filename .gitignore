@@ -23,3 +23,7 @@ target
 # Agent directory
 .agents/
 .claude/
+
+# nakatsu runtime state
+nakatsu.toml
+cache/
