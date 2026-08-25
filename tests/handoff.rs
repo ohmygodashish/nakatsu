@@ -315,3 +315,33 @@ proptest! {
         }
     }
 }
+
+/// The one link `handoff.rs` otherwise leaves untested: songbird has to be able to *decode*
+/// what `discord::attach` hands it. `RawAdapter` declares `CODEC_TYPE_PCM_F32LE`, and that
+/// decoder only exists if some crate in the graph turns on symphonia's `pcm` feature.
+/// Nothing does by default here — librespot-playback asks for flac/mp3/ogg/vorbis and
+/// songbird takes symphonia with `default-features = false` — so the probe finds the format,
+/// the decoder lookup fails, songbird kills the track, `VoiceReader::drop` hands the drain
+/// role back to the Null Pacer, and the bot sits silently in the voice channel while
+/// `/status` reports it as unbound. A missing Cargo feature, invisible at compile time.
+#[tokio::test]
+async fn songbird_can_decode_the_voice_reader_stream() {
+    use songbird::input::{codecs, Input, RawAdapter};
+
+    let (hub, _pacer_rx) = AudioHub::new(300);
+    hub.voice_tx.send(true).unwrap(); // PAT-003
+    let input: Input = RawAdapter::new(
+        VoiceReader::new(&hub),
+        nakatsu::audio::SAMPLE_RATE,
+        CHANNELS,
+    )
+    .into();
+
+    input
+        .make_playable(
+            codecs::get_codec_registry(),
+            codecs::get_probe(),
+            &tokio::runtime::Handle::current(),
+        )
+        .expect("songbird must be able to make the voice stream playable");
+}

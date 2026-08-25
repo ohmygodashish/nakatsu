@@ -31,6 +31,16 @@ futures-util = "0.3"
 
 # --- Audio -------------------------------------------------------------------
 rubato = "0.16"                  # VER-001: librespot does not resample. GUD-005: songbird 0.6 also uses 0.16.
+# Never imported: present purely so cargo's feature unification hands songbird a symphonia
+# with the PCM decoder in it. songbird's `RawAdapter` — the only thing standing between
+# `VoiceReader` and the voice gateway — declares `CODEC_TYPE_PCM_F32LE`, but songbird takes
+# symphonia with `default-features = false` and librespot-playback only asks for
+# flac/mp3/ogg/vorbis, so `pcm` (a symphonia *default* feature) ends up off. The result
+# compiles, connects, and joins the channel, then fails at runtime with "no compatible track
+# found": songbird drops the track, `VoiceReader::drop` returns the drain role to the Null
+# Pacer, and nakatsu sits silent in the voice channel. Covered by
+# `songbird_can_decode_the_voice_reader_stream`. Do not remove.
+symphonia = { version = "0.5", default-features = false, features = ["pcm"] }
 
 # --- Support -----------------------------------------------------------------
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
