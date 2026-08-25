@@ -66,13 +66,14 @@ drain role, not a start operation.
 
 ## Project status
 
-**Milestone 1 of 4 is complete.** The audio path works end to end and the bot can join and
-leave a voice channel. The remaining command surface is specified in full but not yet built.
+**Milestones 1 and 2 of 4 are complete.** The audio path works end to end, the bot joins and
+leaves a voice channel, and the full command surface except `/forget` is built. What is left
+is lifecycle: idle timers, session recovery after sleep, and clean shutdown.
 
 | Milestone | Contents | Status |
 |---|---|---|
 | 1 | Config, rustls provider, zeroconf pairing, ring buffer, sink, Null Pacer, `/speaker on`, `/speaker off` | Done |
-| 2 | Transport commands, activation policy, `/nowplaying`, `/status` | Not started |
+| 2 | Transport commands, activation policy, `/nowplaying`, `/status` | Done |
 | 3 | Idle timers, session supervisor, `/forget`, clean shutdown | Not started |
 | 4 | Integration tests, CI matrix | Not started |
 
@@ -233,18 +234,25 @@ Implemented now:
 |---|---|
 | `/speaker on` | Binds audio output to the voice channel you are currently in |
 | `/speaker off` | Releases the voice channel. The Spotify Connect device stays visible |
-
-Specified and coming in Milestones 2 and 3:
-
-| Command | Behaviour |
-|---|---|
 | `/play`, `/pause`, `/next`, `/prev` | Transport control, mirrored to the Spotify client |
 | `/volume <0-100>` | Absolute volume. There is exactly one gain stage, inside librespot, so the Spotify slider and Discord output are always the same value |
 | `/shuffle <on\|off>` | Shuffle state |
 | `/repeat <off\|context\|track>` | Repeat state. Three-state, because librespot exposes track repeat separately from context repeat |
 | `/nowplaying` | Title, artist, album, duration, cover art |
 | `/status` | Voice state, activation state, buffer occupancy, armed idle timer |
+
+Specified and coming in Milestone 3:
+
+| Command | Behaviour |
+|---|---|
 | `/forget` | Deletes the cached credential blob and rebuilds the session |
+
+Every transport command carries an activation policy. If nakatsu is not the device Spotify is
+currently pointed at, `/pause`, `/next`, `/prev`, `/volume`, `/shuffle`, and `/repeat` take
+over the session and say so; `/play` refuses instead, because taking over would yank audio off
+whichever device is actually playing. No transport command ever fails silently.
+
+`/status` reports the armed idle timer as `none` until Milestone 3 builds the timers.
 
 Nothing is ever posted to a channel automatically. Track changes produce no messages.
 
