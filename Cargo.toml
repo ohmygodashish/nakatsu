@@ -1,6 +1,6 @@
 [package]
 name         = "nakatsu"
-version      = "0.1.0"
+version      = "0.1.1"
 edition      = "2021"
 rust-version = "1.85"            # CON-004, imposed by librespot 0.8.0
 license      = "MIT"
@@ -26,7 +26,6 @@ songbird = { version = "0.6", default-features = false, features = ["driver", "g
 
 # --- Runtime -----------------------------------------------------------------
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
-tokio-util = "0.7"               # CancellationToken (AUD-004)
 futures-util = "0.3"
 
 # --- Audio -------------------------------------------------------------------
