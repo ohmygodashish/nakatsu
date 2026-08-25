@@ -1,7 +1,7 @@
 //! nakatsu: a Spotify Connect receiver that renders into a Discord voice channel.
 //!
-//! Spec: docs/spec-architecture-nakatsu.md
-//! Pinned-library verification: docs/spec-verification-nakatsu.md
+//! Spec: docs/spec-architecture.md
+//! Pinned-library verification: docs/spec-verification.md
 
 // Milestone 1 builds the audio path and voice binding. Several accessors exist and are
 // tested but have no caller until /status, /nowplaying, and the idle timers land in
