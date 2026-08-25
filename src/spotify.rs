@@ -88,7 +88,12 @@ impl NowPlaying {
 
 pub struct SpotifySession {
     pub spirc: Spirc,
+    /// Held so the one gain stage outlives `build` (AUD-010). Read by the milestone 3
+    /// supervisor, which must carry the current volume across a session rebuild.
+    #[allow(dead_code)]
     pub mixer: Arc<dyn Mixer>,
+    /// LIF-006: the supervisor watches this for session death.
+    #[allow(dead_code)]
     pub session: Session,
 }
 

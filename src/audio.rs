@@ -44,6 +44,8 @@ impl Ring {
         }
     }
 
+    /// Test-only observers of the AUD-002 sizing and the FLS-005 epoch counter.
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -54,6 +56,7 @@ impl Ring {
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }

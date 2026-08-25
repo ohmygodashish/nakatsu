@@ -3,12 +3,8 @@
 //! Spec: docs/spec-architecture.md
 //! Pinned-library verification: docs/spec-verification.md
 
-// Milestone 1 builds the audio path and voice binding. Several accessors exist and are
-// tested but have no caller until /status, /nowplaying, and the idle timers land in
-// milestones 2 and 3. Remove this once those are wired up.
-#![allow(dead_code)]
-
 mod audio;
+mod commands;
 mod config;
 mod discord;
 mod sink;
@@ -19,8 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
 use serenity::all::{
-    Command, CommandInteraction, CreateCommand, CreateInteractionResponse,
-    CreateInteractionResponseMessage, GatewayIntents, GuildId, Interaction,
+    Command, CreateInteractionResponse, CreateInteractionResponseMessage, GatewayIntents, GuildId,
+    Interaction,
 };
 use serenity::async_trait;
 use serenity::client::{Context, EventHandler};
@@ -28,19 +24,9 @@ use songbird::SerenityInit;
 use tokio::sync::broadcast;
 
 use crate::audio::{null_pacer, AudioHub};
+use crate::commands::Shared;
 use crate::config::Config;
 use crate::spotify::{AppEvent, NowPlaying};
-
-struct Shared {
-    hub: Arc<AudioHub>,
-    guild_id: GuildId,
-    #[allow(dead_code)] // read by /nowplaying and /status in milestone 2
-    state: Arc<Mutex<NowPlaying>>,
-}
-
-impl serenity::prelude::TypeMapKey for Shared {
-    type Value = Arc<Shared>;
-}
 
 struct Handler;
 
@@ -52,19 +38,11 @@ impl EventHandler for Handler {
 
         // GUD-001: guild-scoped registration propagates immediately instead of over
         // roughly an hour.
-        let cmds = vec![CreateCommand::new("speaker")
-            .description("Bind or release nakatsu's voice output")
-            .add_option(serenity::all::CreateCommandOption::new(
-                serenity::all::CommandOptionType::SubCommand,
-                "on",
-                "Bind audio output to your current voice channel",
-            ))
-            .add_option(serenity::all::CreateCommandOption::new(
-                serenity::all::CommandOptionType::SubCommand,
-                "off",
-                "Release the voice connection. The Spotify device stays visible",
-            ))];
-        if let Err(e) = shared.guild_id.set_commands(&ctx.http, cmds).await {
+        if let Err(e) = shared
+            .guild_id
+            .set_commands(&ctx.http, commands::register())
+            .await
+        {
             tracing::error!("registering guild commands: {e}");
         }
         let _ = Command::set_global_commands(&ctx.http, vec![]).await;
@@ -75,16 +53,14 @@ impl EventHandler for Handler {
             return;
         };
         let shared = shared(&ctx).await;
-        let reply = handle(&ctx, &shared, &cmd).await;
-        let (text, ephemeral) = match reply {
-            Ok(t) => (t, false),
+        let msg = match commands::handle(&ctx, &shared, &cmd).await {
+            Ok(m) => m,
             // ACT-005 / spec 4.1: every failed precondition replies, ephemerally, and never
             // fails silently.
-            Err(e) => (format!("{e}"), true),
+            Err(e) => CreateInteractionResponseMessage::new()
+                .content(format!("{e}"))
+                .ephemeral(true),
         };
-        let msg = CreateInteractionResponseMessage::new()
-            .content(text)
-            .ephemeral(ephemeral);
         if let Err(e) = cmd
             .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
             .await
@@ -101,43 +77,6 @@ async fn shared(ctx: &Context) -> Arc<Shared> {
         .get::<Shared>()
         .expect("Shared inserted at startup")
         .clone()
-}
-
-async fn handle(ctx: &Context, shared: &Arc<Shared>, cmd: &CommandInteraction) -> Result<String> {
-    let guild_id = cmd.guild_id.context("nakatsu only works inside a guild")?;
-    let sub = cmd
-        .data
-        .options
-        .first()
-        .map(|o| o.name.as_str())
-        .unwrap_or("");
-
-    match (cmd.data.name.as_str(), sub) {
-        ("speaker", "on") => {
-            use discord::BindOutcome::*;
-            match discord::speaker_on(ctx, &shared.hub, guild_id, shared.guild_id, cmd.user.id)
-                .await?
-            {
-                Bound { channel, warnings } => {
-                    let mut s = format!(
-                        "Bound to <#{channel}>. Select **nakatsu** in your Spotify device list."
-                    );
-                    for w in warnings {
-                        s.push_str("\n:warning: ");
-                        s.push_str(&w);
-                    }
-                    Ok(s)
-                }
-                Moved { channel } => Ok(format!("Moved to <#{channel}>.")),
-                AlreadyBound { channel } => Ok(format!("Already bound to <#{channel}>.")),
-            }
-        }
-        ("speaker", "off") => {
-            discord::speaker_off(ctx, guild_id).await?;
-            Ok("Released the voice channel. nakatsu is still in your Spotify device list.".into())
-        }
-        _ => Err(anyhow::anyhow!("Unknown command.")),
-    }
 }
 
 fn main() -> Result<()> {
@@ -190,10 +129,13 @@ async fn run() -> Result<()> {
         tx.clone(),
     ));
 
+    let spot = Arc::new(spot);
     let shared = Arc::new(Shared {
         hub: hub.clone(),
         guild_id: GuildId::new(cfg.discord.guild_id),
         state,
+        spot: spot.clone(),
+        cfg: cfg.clone(),
     });
 
     // EXT-002: GUILD_VOICE_STATES is what lets nakatsu see who is in the bound channel,
