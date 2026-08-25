@@ -1,0 +1,810 @@
+---
+title: nakatsu - Spotify Connect Receiver as a Discord Voice Output Device
+version: 1.0
+date_created: 2026-08-25
+last_updated: 2026-08-25
+owner: Project owner (self-hosted, single operator)
+tags: [architecture, design, app, audio, discord, spotify, rust]
+---
+
+# Introduction
+
+nakatsu is a self-hosted Discord bot, written in Rust, that registers itself as a Spotify Connect device. When the operator selects nakatsu from the device list in any Spotify client, nakatsu receives the audio stream directly from Spotify's servers, decodes it, and transmits it into a Discord voice channel.
+
+nakatsu is not a music-search bot. It does not accept song requests, maintain a queue, or resolve search terms. It behaves as a network speaker: the Spotify client selects the content, and nakatsu renders that content into a Discord voice channel. A limited set of Discord slash commands provides transport control that is bidirectionally synchronised with the Spotify client.
+
+This specification is self-contained. It defines the complete set of requirements, constraints, interfaces, and acceptance criteria required to implement nakatsu without reference to prior discussion.
+
+## 1. Purpose & Scope
+
+### 1.1 Purpose
+
+Define the requirements, constraints, and interfaces for a single-guild Discord bot that acts as a Spotify Connect audio sink and a Discord voice audio source.
+
+### 1.2 In Scope
+
+- Registration as a Spotify Connect device visible in the operator's Spotify device list.
+- Reception and decoding of Spotify audio via the embedded librespot library.
+- Transmission of decoded audio into one Discord voice channel.
+- Discord slash commands for voice binding, transport control, status reporting, and credential management.
+- Local, cross-platform, self-hosted operation on Windows, macOS, and Linux.
+
+### 1.3 Out of Scope
+
+- Spotify Web API integration of any kind. No search, no queue manipulation, no playlist browsing, no OAuth authorization code flow.
+- Multi-guild concurrent playback.
+- Voice reception from Discord, transcription, or recording.
+- Audio sources other than Spotify (local files, internet radio, AirPlay).
+- Public distribution, bot verification, or listing in bot directories.
+- Any accommodation for Spotify Free accounts.
+
+### 1.4 Intended Audience
+
+Software engineers or code-generation systems implementing nakatsu in Rust.
+
+### 1.5 Assumptions
+
+- The operator holds an active Spotify Premium subscription.
+- The host machine and the controlling Spotify client are on the same local network at the time of first pairing.
+- The bot is used privately by the operator and a small number of known participants.
+- The operator accepts the legal position described in Section 3.9.
+
+## 2. Definitions
+
+| Term | Definition |
+|---|---|
+| **Activation** | The state in which nakatsu is the currently selected output device in Spotify's Connect system. Most Spirc control methods are no-operations when nakatsu is not activated. |
+| **AC** | Acceptance Criterion. |
+| **Buffer depth** | The quantity of decoded audio held in the ring buffer, expressed in milliseconds of playback time. |
+| **Consumer** | The component draining frames from the ring buffer. Exactly one exists at all times: either the Null Pacer or the Voice Reader. |
+| **DAVE** | Discord Audio and Video Encryption. Discord's end-to-end encryption protocol for voice channels. |
+| **Drain role** | Exclusive responsibility for removing frames from the ring buffer. Transferred between the Null Pacer and the Voice Reader. |
+| **Epoch** | A monotonically increasing counter used to signal that buffered audio is stale and must be discarded. |
+| **Frame** | 20 milliseconds of audio. At 48 kHz stereo this is 960 samples per channel, 1920 interleaved `f32` values, 7680 bytes. |
+| **Guild** | A Discord server. |
+| **librespot** | An open-source, reverse-engineered client library implementing the Spotify Connect protocol. |
+| **mDNS** | Multicast DNS. The local network discovery protocol used by Spotify Connect zeroconf pairing. |
+| **MSRV** | Minimum Supported Rust Version. |
+| **Null Pacer** | A task that drains and discards frames at real-time rate when no voice connection exists, preserving the clocking invariant. |
+| **PCM** | Pulse-Code Modulation. Uncompressed audio sample data. |
+| **Ring buffer** | The bounded shared buffer between the librespot player thread and the consumer. |
+| **Sink** | An implementation of librespot's `audio_backend::Sink` trait. The destination for decoded PCM. |
+| **Spirc** | Spotify Inter-Process Remote Control. The librespot component implementing Connect device state and control. |
+| **SoftMixer** | librespot's software volume attenuation component. |
+| **Steal** | Activation policy in which a command calls `activate()` to acquire active-device status before executing. |
+| **Voice Reader** | The `std::io::Read` implementation supplying PCM to songbird when a voice connection exists. |
+| **Zeroconf** | Spotify Connect's local network device discovery mechanism, advertised over mDNS. |
+
+## 3. Requirements, Constraints & Guidelines
+
+### 3.1 Core Architecture
+
+- **ARC-001**: librespot MUST be embedded as a library dependency. nakatsu MUST NOT spawn librespot as a child process, and MUST NOT communicate with it over pipes, files, or sockets.
+- **ARC-002**: Audio MUST flow through a custom implementation of `librespot_playback::audio_backend::Sink`. No operating-system audio backend (ALSA, PulseAudio, WASAPI, CoreAudio, rodio) may be initialised.
+- **ARC-003**: The system MUST maintain exactly three concurrent execution contexts: a Tokio runtime hosting serenity and songbird, a synchronous librespot player thread, and the Spirc event loop running on the Tokio runtime.
+- **ARC-004**: The ring buffer MUST be the only shared mutable state between the librespot player thread and the consumer. All other cross-context communication MUST use message passing.
+- **ARC-005**: The sink implementation MUST use `std::sync` synchronisation primitives. It MUST NOT use Tokio synchronisation primitives and MUST NOT be `async`.
+
+### 3.2 Audio Pipeline
+
+- **AUD-001**: The ring buffer MUST be bounded. Its bounded nature is the sole real-time clocking mechanism for the entire pipeline.
+- **AUD-002**: Default buffer depth MUST be 300 milliseconds. This value MUST be configurable at runtime via configuration file without recompilation.
+- **AUD-003**: When the ring buffer is full, `Sink::write` MUST block, thereby throttling librespot to real-time decode rate.
+- **AUD-004**: `Sink::write` MUST NOT block indefinitely. It MUST block with a timeout or honour a cancellation token, to permit clean process shutdown.
+- **AUD-005**: The audio format at the ring buffer MUST be interleaved stereo `f32` at 48000 Hz.
+- **AUD-006**: `AudioFormat::F32` MUST be requested from librespot, to align with songbird's `RawAdapter` input format and eliminate a conversion stage.
+- **AUD-007**: Sample rate conversion from 44100 Hz to 48000 Hz MUST occur on the librespot side of the ring buffer, so that the buffer holds only 48000 Hz data.
+- **AUD-008**: If librespot 0.8.0 provides internal resampling to 48000 Hz, that facility MUST be used. If it does not, `rubato` MUST be inserted into the sink path. See VER-001.
+- **AUD-009**: Exactly one consumer MUST hold the drain role at all times. Zero consumers is a defect. Two consumers is a defect.
+- **AUD-010**: Audio gain MUST be applied exclusively by librespot's SoftMixer. Songbird track volume MUST remain fixed at `1.0`. Gain MUST NOT be applied at two points in the pipeline.
+- **AUD-011**: `mixer.get_soft_volume()` MUST be supplied to `Player::new`, and the same mixer instance MUST be supplied to `Spirc::new`.
+
+### 3.3 Consumer Behaviour
+
+- **CSM-001**: The Voice Reader's `Read::read` implementation MUST NEVER return `Ok(0)`. Songbird interprets a zero-length read as end-of-stream and would terminate the track.
+- **CSM-002**: When the ring buffer contains fewer samples than requested, the Voice Reader MUST zero-pad the remainder of the output buffer and return the full requested length.
+- **CSM-003**: The Discord track MUST be a single permanent stream for the lifetime of the voice connection. It MUST NOT be created or destroyed per Spotify track.
+- **CSM-004**: The Voice Reader MUST restore the drain role to the Null Pacer in its `Drop` implementation, not in the `/speaker off` command handler. This guarantees restoration on every termination path including timeout, forced disconnect, gateway reconnection, track error, and panic unwind.
+- **CSM-005**: The Null Pacer MUST NOT terminate. It MUST park on a change notification while the Voice Reader holds the drain role, and resume autonomously when the role is released.
+- **CSM-006**: The Null Pacer MUST NOT busy-poll. It MUST await a change notification while parked.
+- **CSM-007**: The Null Pacer's interval timer MUST use `MissedTickBehavior::Delay` to prevent burst catch-up after scheduler delay.
+
+### 3.4 Buffer Flush Semantics
+
+- **FLS-001**: The ring buffer MUST be flushed on Spotify track change.
+- **FLS-002**: The ring buffer MUST be flushed on seek.
+- **FLS-003**: The ring buffer MUST be flushed on voice connection establishment.
+- **FLS-004**: The ring buffer MUST NOT be flushed on pause or stop. Flushing on pause discards audio that librespot has already counted as played, producing cumulative position drift across pause and resume cycles.
+- **FLS-005**: Flush MUST be signalled by incrementing an atomic epoch counter. The signalling context MUST NOT mutate buffer contents.
+- **FLS-006**: The discard operation MUST be performed by the sink on its next `write` invocation, by comparing the shared epoch against a sink-local copy. This eliminates the race between a flush issued on the Spirc event loop and a write in flight on the player thread.
+- **FLS-007**: A maximum of one 20 ms frame of stale audio MAY survive a flush. This is an accepted tolerance.
+
+### 3.5 Spotify Connect Session
+
+- **SPT-001**: Initial authentication MUST use zeroconf pairing over mDNS. The operator MUST NOT be required to enter Spotify credentials into nakatsu.
+- **SPT-002**: mDNS advertisement MUST use a pure-Rust implementation (librespot's `with-libmdns` feature). The `with-dns-sd` feature MUST NOT be used, as it requires Avahi on Linux and Bonjour on Windows.
+- **SPT-003**: Credential caching MUST be enabled by default (`remote_visibility = true`), causing the device to remain visible in the Spotify device list from any network while the host is running.
+- **SPT-004**: `remote_visibility = false` MUST disable credential caching only, by passing `None` as the credentials path to `Cache::new`, while leaving volume and audio caching operative.
+- **SPT-005**: The Spirc session MUST NOT be shut down when the voice connection is released. The Connect device MUST remain advertised and visible in the Spotify device list at all times while the process runs.
+- **SPT-006**: Loss of activation (playback transferred to another device) MUST NOT be treated as an error condition.
+- **SPT-007**: nakatsu MUST NOT auto-pause Spotify playback when selected as output device with no voice connection established.
+
+### 3.6 Activation Policy
+
+- **ACT-001**: Every transport command MUST determine activation state before execution.
+- **ACT-002**: `/play` MUST use the **refuse** policy. When not activated, it MUST NOT call `activate()`, and MUST reply with an explanation naming the cause.
+- **ACT-003**: `/pause`, `/next`, `/prev`, `/volume`, `/shuffle`, and `/repeat` MUST use the **steal** policy. When not activated, they MUST call `Spirc::activate()` and then execute the requested command.
+- **ACT-004**: Activation state MUST be tracked continuously from the Spirc player event stream and MUST be reported by `/status`.
+- **ACT-005**: A command MUST NOT fail silently. If a Spirc method is a no-operation due to inactivity and policy prevents stealing, the user MUST receive an explanatory reply.
+
+### 3.7 Idle and Lifecycle
+
+- **LIF-001**: Three independent idle timers MUST be maintained. Any timer expiring MUST trigger release of the voice connection.
+
+| Timer | Condition | Duration |
+|---|---|---|
+| `EMPTY_CHANNEL` | No non-bot member present in the bound voice channel | 60 seconds |
+| `PAUSED` | Playback paused or stopped | 300 seconds |
+| `TRANSFERRED` | Playback moved to a different Connect device | 10 seconds |
+
+- **LIF-002**: All timers MUST be cancelled on resumption of playback or on a non-bot member joining the bound channel.
+- **LIF-003**: The state "voice bound but never activated" MUST be treated as identical to `Stopped`. The `PAUSED` timer MUST be armed at the moment the voice connection is established.
+- **LIF-004**: The `EMPTY_CHANNEL` timer MUST be armed at voice connection establishment if and only if no non-bot member is present.
+- **LIF-005**: Voice release triggered by timer expiry MUST follow the identical code path as `/speaker off`.
+- **LIF-006**: A supervisor MUST detect Spotify session death and rebuild the Spirc session. Host sleep, hibernation, and network interruption terminate the session, and it does not self-recover.
+- **LIF-007**: The supervisor MUST restore the voice connection after session rebuild if a voice connection was active prior to session loss.
+- **LIF-008**: Shutdown order MUST be: Spirc shutdown, then buffer drain, then consumer termination. Terminating the consumer before Spirc causes a deadlock on a full ring buffer.
+
+### 3.8 Constraints
+
+- **CON-001**: Spotify Premium is mandatory. Connect playback via librespot does not function on Spotify Free accounts.
+- **CON-002**: Exactly one Spirc session, one Connect device, and one voice channel are supported. `/speaker on` issued from a second guild MUST be rejected with an explicit message. Silent audio hijacking is a defect.
+- **CON-003**: Discord permits one voice connection per guild. This is a platform constraint, not an implementation choice.
+- **CON-004**: MSRV is Rust 1.85, imposed by librespot 0.8.0.
+- **CON-005**: `cmake` is required on Windows unconditionally, as `opus2` builds libopus from source on that platform. On Linux and macOS, `pkgconf` locates an installed libopus if present.
+- **CON-006**: WSL2 default NAT networking prevents mDNS advertisement reaching other devices on the local network. If WSL2 is used, mirrored networking mode MUST be enabled. Native Windows execution is recommended instead.
+- **CON-007**: Docker deployment on Linux requires `--network host` for mDNS advertisement to function.
+- **CON-008**: The Spotify client progress indicator will lead audible output by approximately one buffer depth. This is inherent and is not a defect.
+- **CON-009**: The `TrackChanged` event fires at track load, not at audible onset. `/nowplaying` will therefore be correct approximately one buffer depth early.
+- **CON-010**: Availability is bound to host power state. Sleep, hibernation, and reboot terminate both connections.
+- **CON-011**: Sustained upstream bandwidth equal to the configured voice channel bitrate is required for the duration of playback.
+- **CON-012**: A single rustls crypto provider MUST be installed process-wide at startup, before any other initialisation. librespot and serenity or songbird independently depend on rustls; divergent or absent providers cause a runtime panic.
+
+### 3.9 Legal and Security
+
+- **SEC-001**: The cached credential blob is a long-lived Spotify credential. Its containing directory MUST have permissions set to `0700` on Unix-like systems, and equivalent owner-only access control on Windows.
+- **SEC-002**: The Discord bot token MUST be the only secret present in the configuration file. No Spotify client ID, client secret, or redirect URI is required or permitted.
+- **SEC-003**: The configuration file MUST NOT be committed to version control. A `.gitignore` entry MUST be provided.
+- **SEC-004**: nakatsu uses a reverse-engineered Spotify client and rebroadcasts audio to listeners other than the account holder. This contravenes the Spotify Terms of Service. nakatsu MUST NOT be publicly listed, verified, or distributed as a hosted service.
+- **SEC-005**: Spotify account suspension is a possible consequence of operation. This risk MUST be documented in the project README.
+
+### 3.10 Guidelines
+
+- **GUD-001**: Slash commands SHOULD be registered guild-scoped rather than globally, so that changes propagate immediately rather than over approximately one hour.
+- **GUD-002**: Voice channel bitrate SHOULD be read from the target channel and applied via `Driver::set_bitrate` at connection time, rather than leaving songbird at its default.
+- **GUD-003**: Buffer depth SHOULD be tuned downward from 300 ms if the host is otherwise idle, and upward if audio artefacts are observed under host load.
+- **GUD-004**: The split librespot crates (`librespot-core`, `librespot-playback`, `librespot-connect`, `librespot-metadata`) SHOULD be used in preference to the `librespot` umbrella crate.
+- **GUD-005**: `rubato` SHOULD be pinned to the same major version songbird depends upon, to avoid two copies in the dependency tree.
+
+### 3.11 Patterns
+
+- **PAT-001**: **Drain role handoff.** A `tokio::sync::watch::Sender<bool>` owned by the Voice Reader and observed by the Null Pacer determines which consumer holds the drain role.
+- **PAT-002**: **Drop-based restoration.** Drain role restoration occurs in `Drop`, not in the command handler, so that all termination paths converge.
+- **PAT-003**: **Ordered handoff.** The drain flag MUST be set to `true` before the Voice Reader is constructed. The reverse order permits a stuck-`true` flag with no live reader, which stalls the pipeline.
+- **PAT-004**: **Consumer-side epoch discard.** Flush is signalled by an atomic increment and executed by the writing thread.
+- **PAT-005**: **Continuous tracking, on-demand display.** Player events continuously update a shared `NowPlaying` structure. `/nowplaying` reads the structure. Nothing is posted automatically.
+
+### 3.12 Version Verification
+
+The following MUST be verified against pinned crate versions before implementation begins. Each is a blocking pre-implementation check.
+
+- **VER-001**: Whether librespot 0.8.0 supports internal resampling to 48000 Hz. Determines whether `rubato` is required (AUD-008).
+- **VER-002**: Whether a `Seeked` variant exists in librespot 0.8.0's `PlayerEvent` enumeration. If absent, seek MUST be detected by position discontinuity (FLS-002).
+- **VER-003**: The exact signatures of songbird 0.6.0's `play_only_input`, `RawAdapter::new`, and `Driver::set_bitrate`. These have changed across releases.
+- **VER-004**: Whether librespot 0.8.0 exposes track-level repeat separately from context repeat. If it does not, `/repeat` covers context repeat only and MUST be documented as such.
+- **VER-005**: Whether songbird 0.6.0's DAVE support (via the `davey` dependency) is opt-in or negotiated by default, and whether it affects the raw PCM input path.
+- **VER-006**: Which serenity version songbird 0.6.0's feature flags target.
+
+## 4. Interfaces & Data Contracts
+
+### 4.1 Slash Command Interface
+
+All commands are guild-scoped. All replies to failed preconditions are ephemeral.
+
+#### 4.1.1 Voice Binding
+
+| Command | Parameters | Behaviour |
+|---|---|---|
+| `/speaker on` | none | Binds audio output to the invoking user's current voice channel |
+| `/speaker off` | none | Releases the voice connection. Spirc session is unaffected |
+
+#### 4.1.2 Transport
+
+| Command | Parameters | Spirc mapping | Inactive policy |
+|---|---|---|---|
+| `/play` | none | `Spirc::play` | Refuse |
+| `/pause` | none | `Spirc::pause` | Steal |
+| `/next` | none | `Spirc::next` | Steal |
+| `/prev` | none | `Spirc::prev` | Steal |
+| `/volume` | `level: integer 0-100` | `Spirc::set_volume` | Steal |
+| `/shuffle` | `state: on \| off` | `SpircCommand::Shuffle(bool)` | Steal |
+| `/repeat` | `state: on \| off` | `SpircCommand::Repeat(bool)` | Steal |
+
+#### 4.1.3 Information
+
+| Command | Parameters | Content |
+|---|---|---|
+| `/nowplaying` | none | Track title, artist, album, duration, cover art thumbnail, shuffle state, repeat state |
+| `/status` | none | Voice connection state, bound channel, activation state, buffer occupancy, armed timer and remaining duration, remote visibility setting |
+
+#### 4.1.4 Maintenance
+
+| Command | Parameters | Behaviour |
+|---|---|---|
+| `/forget` | none | Deletes the cached credential blob, rebuilds the Spotify session, reverts to local-network-only visibility until re-paired via zeroconf |
+
+### 4.2 Volume Mapping
+
+```
+spirc_volume = (level * u16::MAX) / 100
+```
+
+Where `level` is the integer 0 to 100 supplied to `/volume`. The result is passed to `Spirc::set_volume(u16)`.
+
+### 4.3 Ring Buffer Contract
+
+```rust
+/// Shared between the librespot player thread (writer) and
+/// exactly one consumer (Null Pacer or Voice Reader).
+pub struct Ring {
+    /// Incremented by the Spirc event loop to signal a flush.
+    /// Never read or written by the consumer.
+    epoch: AtomicU64,
+
+    /// Interleaved stereo f32 at 48000 Hz.
+    /// Capacity = (buffer_depth_ms / 1000) * 48000 * 2 samples.
+    /// At the 300 ms default: 28800 f32 values, 115200 bytes.
+    inner: Mutex<VecDeque<f32>>,
+
+    /// Signalled when space becomes available. Awaited by a blocked writer.
+    space_available: Condvar,
+}
+```
+
+**Writer contract (`Sink::write`, librespot player thread):**
+
+1. Load `epoch` with `Ordering::Acquire`. If it differs from the sink-local copy, lock and clear the buffer, then update the local copy.
+2. Resample to 48000 Hz if VER-001 determines that librespot does not do so.
+3. Append samples. If capacity is exhausted, wait on `space_available` with a timeout, honouring the cancellation token.
+
+**Consumer contract:**
+
+1. Remove up to one frame (1920 `f32` values).
+2. Zero-pad any shortfall.
+3. Never signal end-of-stream.
+4. Notify `space_available`.
+
+**Flush signalling contract (Spirc event loop):**
+
+```rust
+ring.epoch.fetch_add(1, Ordering::Release);
+```
+
+No other buffer interaction is permitted from this context.
+
+### 4.4 Drain Role Contract
+
+```rust
+pub struct AudioHub {
+    ring:     Arc<Ring>,
+    /// true  = Voice Reader holds the drain role
+    /// false = Null Pacer holds the drain role
+    voice_tx: watch::Sender<bool>,
+}
+```
+
+Transitions:
+
+| From | To | Trigger | Mechanism |
+|---|---|---|---|
+| Pacer | Reader | `/speaker on` succeeds | `voice_tx.send(true)` before Reader construction |
+| Reader | Pacer | Any Reader termination | `VoiceReader::drop` sends `false` |
+
+### 4.5 NowPlaying Contract
+
+```rust
+pub struct NowPlaying {
+    track_id:        Option<SpotifyId>,
+    title:           Option<String>,
+    artists:         Vec<String>,
+    album:           Option<String>,
+    cover_id:        Option<String>,
+    duration_ms:     Option<u32>,
+    /// Position as reported at the moment of the last event.
+    last_position_ms: u32,
+    /// Instant at which last_position_ms was reported.
+    position_at:     Instant,
+    playing:         bool,
+    activated:       bool,
+    shuffle:         bool,
+    repeat:          bool,
+}
+```
+
+Live position derivation:
+
+```
+if playing:  last_position_ms + position_at.elapsed().as_millis()
+if paused:   last_position_ms
+```
+
+Cover art URL construction:
+
+```
+https://i.scdn.co/image/{cover_id}
+```
+
+This URL is publicly accessible and is used directly as a Discord embed thumbnail. No image upload occurs.
+
+### 4.6 Configuration Schema
+
+```toml
+[discord]
+token          = "..."      # required, secret
+guild_id       = 000000000  # required, u64
+
+[spotify]
+device_name    = "nakatsu" # advertised in Spotify device list
+device_type    = "speaker"
+initial_volume = 100        # 0-100
+remote_visibility = true    # false disables credential caching
+cache_dir      = "./cache"  # permissions 0700
+
+[audio]
+buffer_depth_ms = 300       # AUD-002
+
+[timers]
+empty_channel_secs = 60
+paused_secs        = 300
+transferred_secs   = 10
+
+[text]
+notify_channel_id = 000000000  # optional, u64; receives the "selected but not bound" notice
+```
+
+### 4.7 `/speaker on` Preflight Contract
+
+Checks execute in order. The first failure aborts with an ephemeral reply.
+
+| Condition | Outcome |
+|---|---|
+| Invoker not in a voice channel | Abort. Instruct user to join a voice channel |
+| Command issued from a guild other than `guild_id` | Abort. State the single-guild constraint (CON-002) |
+| Already bound to the invoker's channel | No-operation. Do not rebuild the track |
+| Bound to a different channel in the same guild | Move the connection. Do not drop the Voice Reader |
+| Missing `CONNECT` permission | Abort. Name the missing permission |
+| Missing `SPEAK` permission | Abort. Name the missing permission |
+| Channel at user limit and bot lacks `MOVE_MEMBERS` | Abort. State that the channel is full |
+| Target is a Stage channel | Abort, or request to speak. Joining as audience produces silence |
+| Bot is server-muted | Proceed, but warn explicitly. This condition is otherwise invisible |
+| Target is the guild AFK channel | Proceed, but warn that Discord may relocate members |
+
+## 5. Acceptance Criteria
+
+### 5.1 Connect Device
+
+- **AC-001**: Given a running nakatsu instance on the local network, When the operator opens the device list in a Spotify client, Then nakatsu appears under the configured `device_name`.
+- **AC-002**: Given nakatsu has never been paired, When the operator selects it in a Spotify client on the same local network, Then playback begins without any credential entry into nakatsu.
+- **AC-003**: Given `remote_visibility = true` and a completed prior pairing, When nakatsu is restarted and the operator's Spotify client is on a different network, Then nakatsu appears in the device list without re-pairing.
+- **AC-004**: Given `remote_visibility = false`, When nakatsu is restarted, Then no credential blob exists on disk and the device is discoverable only from the local network.
+- **AC-005**: Given a bound and playing nakatsu, When `/forget` is invoked, Then the credential blob is deleted, the session is rebuilt, and the device is discoverable only from the local network.
+
+### 5.2 Clocking and Buffer
+
+- **AC-006**: Given nakatsu is selected as Spotify output and no voice connection exists, When playback proceeds, Then the Spotify client progress indicator advances at normal real-time rate and does not stall.
+- **AC-007**: Given the condition in AC-006, When playback begins, Then a single notice is posted to `notify_channel_id` stating that nakatsu is selected but not bound to a voice channel.
+- **AC-008**: Given the condition in AC-006, When playback begins, Then Spotify playback is not paused by nakatsu.
+- **AC-009**: Given a bound nakatsu playing audio, When the operator presses skip in the Spotify client, Then no more than 20 milliseconds of the previous track is audible after the skip.
+- **AC-010**: Given a bound nakatsu playing audio, When the operator presses pause, Then approximately one buffer depth of trailing audio plays before silence, and no position drift accumulates across repeated pause and resume cycles.
+- **AC-011**: Given a bound nakatsu, When Spotify playback is paused for an extended period, Then the voice connection remains established and no end-of-stream is signalled to songbird.
+- **AC-012**: Given `buffer_depth_ms` is changed in configuration, When nakatsu is restarted, Then the new depth takes effect without recompilation.
+
+### 5.3 Voice Binding
+
+- **AC-013**: Given the operator is in a voice channel, When `/speaker on` is invoked, Then nakatsu joins that channel, sets the driver bitrate to the channel bitrate, and begins transmitting.
+- **AC-014**: Given nakatsu is bound, When `/speaker off` is invoked, Then nakatsu leaves the voice channel, the Null Pacer resumes, and nakatsu remains visible in the Spotify device list.
+- **AC-015**: Given nakatsu is bound, When the process is forcibly disconnected by Discord, Then the Null Pacer resumes without operator intervention and the Spotify client does not stall.
+- **AC-016**: Given nakatsu is bound in guild A, When `/speaker on` is invoked in guild B, Then the command is rejected with an explicit message and playback in guild A is unaffected.
+- **AC-017**: Given nakatsu is bound to channel X, When `/speaker on` is invoked by a user in channel Y of the same guild, Then nakatsu moves to channel Y without audio interruption.
+- **AC-018**: Given nakatsu lacks the `SPEAK` permission in the target channel, When `/speaker on` is invoked, Then the command aborts with a reply naming the missing permission.
+
+### 5.4 Activation Policy
+
+- **AC-019**: Given nakatsu is not the active Connect device, When `/play` is invoked, Then nakatsu does not call `activate()` and replies with an explanation of the inactive state.
+- **AC-020**: Given nakatsu is not the active Connect device, When `/pause` is invoked, Then nakatsu calls `activate()` and then pauses.
+- **AC-021**: Given any transport command results in a Spirc no-operation, When the command completes, Then the user receives an explanatory reply rather than silence or a success indication.
+- **AC-022**: Given nakatsu is the active device, When `/volume 45` is invoked, Then the SoftMixer gain is set to 45 percent and the Spotify client volume slider reflects 45 percent.
+- **AC-023**: Given `/volume` has been used, When the Spotify client volume slider is moved, Then Discord output level changes correspondingly, and there is exactly one effective gain stage.
+
+### 5.5 Idle Timers
+
+- **AC-024**: Given nakatsu is bound and the last non-bot member leaves the channel, When 60 seconds elapse, Then nakatsu releases the voice connection.
+- **AC-025**: Given nakatsu is bound and playback is paused, When 300 seconds elapse, Then nakatsu releases the voice connection.
+- **AC-026**: Given nakatsu is bound and playback is transferred to another Connect device, When 10 seconds elapse, Then nakatsu releases the voice connection and the Spirc session remains alive.
+- **AC-027**: Given the `PAUSED` timer is running, When playback resumes, Then the timer is cancelled.
+- **AC-028**: Given `/speaker on` succeeds and Spotify has never selected nakatsu, When 300 seconds elapse, Then nakatsu releases the voice connection.
+- **AC-029**: Given `/speaker on` succeeds with no other member in the channel, When 60 seconds elapse, Then nakatsu releases the voice connection.
+
+### 5.6 Information
+
+- **AC-030**: Given a track is playing, When `/nowplaying` is invoked, Then the reply contains title, artist, album, duration, and a cover art thumbnail.
+- **AC-031**: Given a track change occurs, When no command is invoked, Then no message is posted to any Discord channel.
+- **AC-032**: Given any state, When `/status` is invoked, Then the reply reports voice connection state, activation state, buffer occupancy, armed timer with remaining duration, and `remote_visibility`.
+- **AC-033**: Given shuffle or repeat is changed from the Spotify client, When `/status` is invoked, Then the reported state matches the Spotify client state.
+
+### 5.7 Lifecycle
+
+- **AC-034**: Given nakatsu is bound and playing, When the host machine sleeps and wakes, Then the Spotify session is rebuilt and the voice connection is restored without operator intervention.
+- **AC-035**: Given nakatsu is bound and playing, When the process receives a termination signal, Then it exits cleanly within 5 seconds and does not deadlock on a full ring buffer.
+
+### 5.8 Cross-Platform
+
+- **AC-036**: Given a clean checkout, When `cargo build --release` is executed on Windows with `cmake` and MSVC Build Tools installed, Then the build succeeds.
+- **AC-037**: Given a clean checkout, When `cargo build --release` is executed on Linux and on macOS, Then the build succeeds.
+- **AC-038**: Given nakatsu starts on any supported platform, When the rustls provider is installed at startup, Then no `CryptoProvider` panic occurs during either Spotify or Discord connection establishment.
+
+## 6. Test Automation Strategy
+
+### 6.1 Test Levels
+
+| Level | Scope |
+|---|---|
+| **Unit** | Ring buffer semantics, epoch flush logic, volume mapping arithmetic, timer state machine, activation policy dispatch, `NowPlaying` position derivation |
+| **Integration** | Sink to consumer handoff under simulated load, Null Pacer to Voice Reader transitions, `Drop`-based restoration across all termination paths |
+| **Manual** | Spotify Connect device visibility, zeroconf pairing, audio quality in a live voice channel, sleep and wake recovery, cross-platform builds |
+
+### 6.2 Frameworks
+
+- Built-in `cargo test` with `#[test]` and `#[tokio::test]`.
+- `tokio::time::pause` and `advance` for deterministic timer testing without wall-clock delay.
+- `proptest` for ring buffer invariants under randomised write and drain interleavings.
+- `criterion` for sink write path throughput, if AUD-008 requires `rubato`.
+
+### 6.3 Test Doubles
+
+- **Fake producer**: writes generated PCM at a controllable rate, substituting for librespot. Enables testing of starvation, saturation, and flush without a Spotify account.
+- **Fake consumer**: drains at a controllable rate, substituting for songbird. Enables testing of writer blocking and clock throttling without a Discord connection.
+- Neither the Spotify Connect protocol nor the Discord voice gateway is mocked. Both are covered by manual acceptance testing.
+
+### 6.4 Test Data Management
+
+Generated sine waves and known sample patterns at 44100 Hz and 48000 Hz. No recorded audio is stored in the repository.
+
+### 6.5 CI/CD Integration
+
+GitHub Actions matrix across `windows-latest`, `ubuntu-latest`, and `macos-latest`. Each job runs `cargo build --release`, `cargo test`, `cargo clippy -- -D warnings`, and `cargo fmt --check`. `cmake` installation is required in the Windows job. Live Spotify and Discord tests are excluded from CI.
+
+### 6.6 Coverage Requirements
+
+Minimum 80 percent line coverage on the ring buffer, epoch flush, drain handoff, timer, and activation policy modules. No coverage threshold is imposed on serenity command handler boilerplate.
+
+### 6.7 Performance Testing
+
+- Sustained 4-hour playback with buffer occupancy sampled at 1 Hz. Occupancy must remain bounded and must not trend toward either zero or saturation.
+- Underrun counter must remain at zero across a 1-hour session on an otherwise idle host.
+- Sink write path must complete well within the real-time budget, verified by benchmark if `rubato` is in the path.
+
+## 7. Rationale & Context
+
+### 7.1 Why librespot and not an official interface
+
+Two official Spotify interfaces exist. The Web API `/me/player/devices` endpoint is read and control only and provides no mechanism to register a device. The Web Playback SDK does create a genuine Connect device, but executes only in a browser and decodes through Widevine EME, which protects the decrypted PCM from capture. librespot is the only implementation that both registers as a Connect device and yields raw PCM under application control. This choice is what makes CON-001 and SEC-004 unavoidable.
+
+### 7.2 Why embed rather than subprocess
+
+A subprocess design communicates over a pipe, which imposes a fixed operating-system buffer size (64 KB on Linux, approximately 370 ms) rather than a chosen depth, and differs in semantics between Windows and Unix. More significantly, a subprocess reports only a base62 track identifier, which forces a Spotify Web API OAuth flow to resolve metadata. Embedding provides `librespot-metadata` over the existing authenticated session, eliminating that entire dependency and reducing the project's secret material to the Discord bot token alone. Embedding is also what permits nakatsu to be operating-system agnostic, since the custom sink replaces any platform audio backend.
+
+### 7.3 Why the buffer is bounded
+
+With a platform audio backend, the sound card clock throttles librespot to real time. A custom sink has no such clock. The bounded ring buffer reconstructs it: when full, the writer blocks, and the consumer's 20 ms cadence releases exactly enough space to sustain real-time decode. This is the same mechanism a pipe provides, with the depth chosen deliberately rather than inherited.
+
+The 300 ms default balances two failure modes. Lower depths tighten synchronisation with the Spotify progress indicator and shorten skip response, but leave less margin for scheduler jitter on a desktop that is concurrently running other workloads. Higher depths increase resilience at the cost of responsiveness.
+
+### 7.4 Why exactly one consumer, always
+
+Because the bounded buffer is the clock, the absence of a consumer stops the clock. If Spotify selects nakatsu while no voice connection exists, the buffer fills, `Sink::write` blocks, and the Spotify client appears frozen mid-track. This is not a crash but presents as one. The Null Pacer preserves the invariant by draining and discarding at real-time rate, so the Spotify client behaves normally and audio is simply routed nowhere. Binding to voice becomes a handoff of the drain role rather than a start operation, which collapses two code paths into one.
+
+The alternative of pausing Spotify when unbound was rejected under SPT-007: silently pausing a user's music is more surprising than routing it to no listener.
+
+### 7.5 Why `Drop` restores the drain role
+
+Voice connections terminate through many paths: explicit command, three separate idle timers, forced disconnection by Discord, gateway reconnection, songbird track error, and panic unwind. Placing restoration in the `/speaker off` handler would require every one of those paths to remember to restore it, and any omission produces the stall described in Section 7.4. `Drop` runs on all of them.
+
+### 7.6 Why the sink performs the flush
+
+The flush signal originates on the Spirc event loop while a write may be in flight on the player thread. If the event loop clears the buffer directly, it can discard part of a newly written chunk or leave a fragment of the old track. Signalling by atomic increment and executing the discard on the writing thread eliminates the race entirely, at a cost of one atomic load per write and a tolerance of one stale frame.
+
+### 7.7 Why flush on skip but not on pause
+
+At the moment of pause, approximately one buffer depth of audio is written but unplayed. librespot has already advanced its reported position past that audio. Discarding it therefore loses that duration on every pause and resume cycle, and the error accumulates. Retaining it costs one buffer depth of trailing audio after the pause is pressed, which does not accumulate. Track change and seek are different: the buffered audio belongs to content that is no longer current, so retaining it is audibly wrong.
+
+### 7.8 Why gain lives in librespot
+
+`Spirc::set_volume(u16)` routes through the Spirc state machine and publishes the resulting volume back to Spotify's servers. Applying gain in librespot's SoftMixer therefore keeps the Spotify client slider and the Discord output level as a single value, and permits `/volume 45` to be absolute rather than a relative step. Applying gain in songbird instead would create two independent gain stages that drift apart and confuse the operator.
+
+### 7.9 Why activation policy differs per command
+
+Most `Spirc` methods are documented no-operations when nakatsu is not the active device. Without handling, every transport command fails silently whenever Spotify is pointed elsewhere, which is indistinguishable from a broken bot.
+
+`/play` refuses because its semantic precondition is that playback is not currently happening on nakatsu, so stealing would surprise the operator by yanking audio from whichever device is actually playing. The remaining transport commands steal because their semantic precondition is that the operator already believes nakatsu is the active output, making activation the operator's evident intent.
+
+### 7.10 Why three idle timers rather than one
+
+An empty voice channel is unambiguous evidence that nobody is listening, so 60 seconds is generous. A pause, by contrast, is routine: selecting the next playlist, answering a phone call, or stepping away briefly. A 60-second pause timeout would disconnect during ordinary use, so 300 seconds applies. Transfer to another device is the clearest signal of all, since the operator explicitly moved audio elsewhere, so 10 seconds suffices.
+
+### 7.11 Why the Spirc session outlives the voice connection
+
+If Spirc were shut down on voice release, nakatsu would disappear from the Spotify device list and require reselection on every use. Since idle timers cause frequent automatic release, this would make the bot impractical. Keeping Spirc alive means the device is permanently present and only the Discord side is transient.
+
+### 7.12 Why no Spotify Web API
+
+The Web API is required only for search and queue manipulation, both of which are out of scope. Avoiding it eliminates a second OAuth flow, a local callback listener, token refresh handling, a client ID and secret in configuration, and the state reconciliation problem of defining what queueing means when the Spotify client owns the queue. `SpircCommand::Load` remains available should URI-based loading be added later without introducing the Web API.
+
+### 7.13 Why the Null Pacer must not busy-poll
+
+A 20 ms interval that runs unconditionally would consume CPU continuously even while the Voice Reader holds the drain role, on a machine the operator is using for other work. Parking on a watch channel change notification reduces the idle cost to zero.
+
+## 8. Dependencies & External Integrations
+
+### External Systems
+
+- **EXT-001**: **Spotify Connect infrastructure** - Provides device registration, control-plane state synchronisation, and encrypted audio delivery. Integration via reverse-engineered protocol client. Not an officially supported integration.
+- **EXT-002**: **Discord Gateway** - WebSocket connection for guild events, voice state updates, and slash command interactions. Requires the `GUILD_VOICE_STATES` intent.
+- **EXT-003**: **Discord Voice Gateway and RTP endpoint** - Outbound WebSocket and UDP for encrypted Opus transmission.
+- **EXT-004**: **Spotify image CDN** - Public, unauthenticated retrieval of cover art by identifier. Used only as an embed thumbnail URL.
+
+### Third-Party Services
+
+- **SVC-001**: **Spotify Premium subscription** - Mandatory. Connect playback via librespot does not function on Free accounts.
+- **SVC-002**: **Discord bot application** - Requires a bot token, the `GUILD_VOICE_STATES` intent, and `CONNECT` and `SPEAK` permissions in target channels.
+
+### Infrastructure Dependencies
+
+- **INF-001**: **Host machine, operator-controlled** - Windows, macOS, or Linux. Availability of the bot equals availability of the host. Sleep and hibernation terminate both connections.
+- **INF-002**: **Local network with mDNS reachability** - Required for initial zeroconf pairing. Required permanently if `remote_visibility = false`.
+- **INF-003**: **Outbound network only** - No inbound port forwarding, reverse proxy, or TLS certificate is required. Discord voice uses outbound UDP and WebSocket.
+- **INF-004**: **Sustained upstream bandwidth** - Equal to the configured voice channel bitrate, for the full duration of playback.
+- **INF-005**: **UDP port 5353** - Must be permitted through the host firewall for mDNS advertisement. On Windows, a firewall prompt appears at first run and must be accepted.
+- **INF-006**: **Writable cache directory** - With owner-only permissions, for the credential blob, volume state, and audio cache.
+
+### Data Dependencies
+
+- **DAT-001**: **Spotify track metadata** - Retrieved over the authenticated librespot session. Provides title, artist, album, duration, and cover identifier.
+- **DAT-002**: **Cached credential blob** - Written after zeroconf pairing when `remote_visibility = true`. Long-lived credential material.
+
+### Technology Platform Dependencies
+
+- **PLT-001**: **Rust toolchain, minimum 1.85** - Imposed by librespot 0.8.0.
+- **PLT-002**: **C toolchain and `cmake`** - Required on Windows unconditionally for libopus compilation. On Linux and macOS, `pkgconf` locates an installed libopus if present.
+- **PLT-003**: **Single process-wide rustls crypto provider** - Both the Spotify and Discord stacks depend on rustls. A provider must be installed before any other initialisation.
+- **PLT-004**: **Pure-Rust mDNS implementation** - Selected in preference to platform service discovery, to avoid Avahi and Bonjour system dependencies.
+
+### Pinned Library Versions
+
+Recorded as architectural constraints because the API surfaces referenced throughout this specification are version-specific.
+
+| Crate | Version | Note |
+|---|---|---|
+| `librespot-*` | 0.8.0 | Sets MSRV 1.85. Provides `Spirc::set_volume`, `Spirc::activate`, `SpircCommand::Load` |
+| `songbird` | 0.6.0 | Uses `opus2`, introducing PLT-002. Depends on `davey` for DAVE |
+| `serenity` | 0.12.5 | Compatibility with songbird 0.6.0 requires confirmation, see VER-006 |
+| `rubato` | 0.16 | Required only if VER-001 determines librespot does not resample internally |
+| `tokio` | 1.x | Features: `macros`, `rt-multi-thread`, `sync`, `time` |
+
+### Compliance Dependencies
+
+- **COM-001**: **Spotify Terms of Service** - nakatsu uses a reverse-engineered client and rebroadcasts audio beyond the account holder. Both contravene the Terms of Service. Consequence is potential account suspension. Mitigation is restriction to private use, per SEC-004.
+- **COM-002**: **Discord Developer Terms of Service** - Standard bot operation. No specific conflict identified.
+
+## 9. Examples & Edge Cases
+
+### 9.1 Sink write with epoch discard
+
+```rust
+impl Sink for DiscordSink {
+    fn write(&mut self, packet: AudioPacket, converter: &mut Converter)
+        -> SinkResult<()>
+    {
+        // Consumer-side discard: performed by the writing thread,
+        // eliminating the race with a flush issued on the event loop.
+        let current = self.ring.epoch.load(Ordering::Acquire);
+        if current != self.seen_epoch {
+            self.ring.inner.lock().unwrap().clear();
+            self.seen_epoch = current;
+        }
+
+        let samples: Vec<f32> = converter.f64_to_f32(packet.samples()?);
+        let samples = self.resample_if_required(samples);
+
+        let mut buf = self.ring.inner.lock().unwrap();
+        for sample in samples {
+            // Bounded wait, never indefinite: an unbounded block here
+            // deadlocks process shutdown (AUD-004, LIF-008).
+            while buf.len() >= self.capacity {
+                if self.cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let (guard, timeout) = self.ring
+                    .space_available
+                    .wait_timeout(buf, Duration::from_millis(100))
+                    .unwrap();
+                buf = guard;
+                if timeout.timed_out() && self.cancel.is_cancelled() {
+                    return Ok(());
+                }
+            }
+            buf.push_back(sample);
+        }
+        Ok(())
+    }
+}
+```
+
+### 9.2 Voice Reader with silence padding and Drop restoration
+
+```rust
+impl Read for VoiceReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.ring.read_into(buf);
+        // Zero-pad the shortfall. Returning Ok(0) would signal
+        // end-of-stream to songbird and terminate the track (CSM-001).
+        buf[n..].fill(0);
+        self.ring.space_available.notify_one();
+        Ok(buf.len())
+    }
+}
+
+impl Drop for VoiceReader {
+    fn drop(&mut self) {
+        // Restoration on every termination path: explicit command,
+        // any of three idle timers, forced disconnect, gateway
+        // reconnection, track error, panic unwind (CSM-004, PAT-002).
+        let _ = self.voice_tx.send(false);
+    }
+}
+```
+
+### 9.3 Null Pacer
+
+```rust
+async fn null_pacer(hub: Arc<AudioHub>, mut voice: watch::Receiver<bool>) {
+    let mut tick = interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut scratch = vec![0f32; 1920]; // one 20 ms stereo frame
+
+    loop {
+        if *voice.borrow_and_update() {
+            // Park rather than poll: zero CPU while the Voice Reader
+            // holds the drain role (CSM-006).
+            let _ = voice.changed().await;
+            continue;
+        }
+        select! {
+            _ = tick.tick()     => { hub.ring.drain_frame(&mut scratch); }
+            // Yield mid-interval on handoff, preventing a double read
+            // by two consumers in the same 20 ms window (AUD-009).
+            _ = voice.changed() => { continue; }
+        }
+    }
+}
+```
+
+### 9.4 Activation-aware command dispatch
+
+```rust
+enum InactivePolicy { Refuse, Steal }
+
+async fn dispatch(
+    spirc: &Spirc,
+    state: &NowPlaying,
+    policy: InactivePolicy,
+    action: impl FnOnce(&Spirc),
+) -> Result<String, String> {
+    if !state.activated {
+        match policy {
+            InactivePolicy::Refuse => {
+                return Err(
+                    "nakatsu is not the active Spotify output. \
+                     Select nakatsu in the Spotify device list first."
+                        .into(),
+                );
+            }
+            InactivePolicy::Steal => {
+                spirc.activate()?;
+            }
+        }
+    }
+    action(spirc);
+    Ok("Done.".into())
+}
+```
+
+### 9.5 Volume mapping
+
+```rust
+// /volume 45
+let level: u8 = 45;
+let spirc_volume = ((level as u32 * u16::MAX as u32) / 100) as u16; // 29491
+spirc.set_volume(spirc_volume)?;
+// Songbird track volume remains 1.0, permanently (AUD-010).
+```
+
+### 9.6 Ordered handoff in `/speaker on`
+
+```rust
+// Order is significant (PAT-003).
+let call = manager.join(guild_id, target_channel).await?;
+let mut driver = call.lock().await;
+driver.set_bitrate(Bitrate::BitsPerSecond(channel.bitrate as i32));
+
+hub.ring.flush();                       // FLS-003
+hub.voice_tx.send(true)?;               // transfer role BEFORE constructing
+let reader = VoiceReader::new(hub.clone());
+let handle = driver.play_only_input(RawAdapter::new(reader, 48_000, 2).into());
+handle.add_event(Event::Track(TrackEvent::Error), ErrorHandler)?;
+
+// Constructing the reader first risks a stuck-true flag with no live
+// reader if any intervening step fails, which stalls the pipeline.
+```
+
+### 9.7 Edge case matrix
+
+| Scenario | Required behaviour |
+|---|---|
+| Spotify selects nakatsu, no voice connection | Null Pacer drains, progress advances normally, single notice posted, Spotify not paused |
+| Spotify playback paused indefinitely | Silence frames emitted, connection retained until the 300 s timer fires |
+| Playback transferred to another device | Silence, no error, 10 s timer armed, Spirc session retained |
+| Skip pressed | Epoch incremented, buffer cleared on next write, at most one stale frame audible |
+| Seek performed | Identical handling to skip |
+| Host sleeps and wakes | Gateway resumes automatically, Spirc session rebuilt by supervisor, voice restored if previously bound |
+| `/speaker on` from a second guild | Rejected explicitly, guild A playback unaffected |
+| Bot server-muted in target channel | Connection proceeds, explicit warning issued |
+| Target is a Stage channel | Abort or request to speak, never join silently as audience |
+| Voice channel emptied | 60 s timer, then release |
+| `/speaker on` then Spotify never selects nakatsu | Treated as `Stopped`, 300 s timer armed at bind time |
+| Process termination during playback | Spirc shutdown, drain, consumer terminate, clean exit within 5 s |
+| Two rustls consumers, no provider installed | Prevented by installing a single provider at startup before all other initialisation |
+
+## 10. Validation Criteria
+
+Compliance requires all of the following.
+
+1. All acceptance criteria AC-001 through AC-038 pass.
+2. All six version verifications VER-001 through VER-006 are resolved and documented in the repository before implementation begins.
+3. `cargo build --release` succeeds on Windows, macOS, and Linux from a clean checkout, with documented prerequisites.
+4. `cargo clippy -- -D warnings` and `cargo fmt --check` pass.
+5. Coverage thresholds in Section 6.6 are met.
+6. No Spotify Web API call exists anywhere in the codebase.
+7. No Spotify client ID, client secret, or redirect URI exists in configuration or source.
+8. Grep confirms no operating-system audio backend is initialised.
+9. The cache directory is created with owner-only permissions on all supported platforms.
+10. Static inspection confirms `Ok(0)` is unreachable in the Voice Reader's `read`.
+11. Static inspection confirms drain role restoration occurs only in `Drop`.
+12. Static inspection confirms songbird track volume is never set to a value other than `1.0`.
+13. Sustained 4-hour playback shows bounded buffer occupancy with zero underruns on an idle host.
+14. The README documents Spotify Premium requirement, the Terms of Service position, and the account suspension risk.
+
+## 11. Related Specifications / Further Reading
+
+| Resource | URL |
+|---|---|
+| librespot repository | https://github.com/librespot-org/librespot |
+| librespot-connect API documentation | https://docs.rs/librespot-connect |
+| librespot-playback API documentation | https://docs.rs/librespot-playback |
+| librespot Connect example (`play_connect.rs`) | https://github.com/librespot-org/librespot |
+| songbird repository | https://github.com/serenity-rs/songbird |
+| songbird API documentation | https://docs.rs/songbird |
+| serenity repository | https://github.com/serenity-rs/serenity |
+| rubato API documentation | https://docs.rs/rubato |
+| Reference implementation of the same architecture, game host | https://github.com/matkhl/FH6-Spotify-Radio |
+| librespot C-ABI wrapper, illustrating in-process PCM extraction | https://github.com/matkhl/librespotclib |
