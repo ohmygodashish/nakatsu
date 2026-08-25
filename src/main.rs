@@ -9,14 +9,16 @@ mod config;
 mod discord;
 mod sink;
 mod spotify;
+mod timers;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use serenity::all::{
-    Command, CreateInteractionResponse, CreateInteractionResponseMessage, GatewayIntents, GuildId,
-    Interaction,
+    ChannelId, Command, CreateInteractionResponse, CreateInteractionResponseMessage,
+    GatewayIntents, GuildId, Interaction, VoiceState,
 };
 use serenity::async_trait;
 use serenity::client::{Context, EventHandler};
@@ -27,6 +29,7 @@ use crate::audio::{null_pacer, AudioHub};
 use crate::commands::Shared;
 use crate::config::Config;
 use crate::spotify::{AppEvent, NowPlaying};
+use crate::timers::Idle;
 
 struct Handler;
 
@@ -46,6 +49,29 @@ impl EventHandler for Handler {
             tracing::error!("registering guild commands: {e}");
         }
         let _ = Command::set_global_commands(&ctx.http, vec![]).await;
+    }
+
+    /// LIF-002 and LIF-004. Recomputed on every voice state change in the guild, because
+    /// the interesting transitions are "last listener left" and "first listener joined"
+    /// and both arrive as somebody else's update.
+    async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
+        let shared = shared(&ctx).await;
+        if new.guild_id != Some(shared.guild_id) {
+            return;
+        }
+        let manager = songbird::get(&ctx)
+            .await
+            .expect("songbird registered at client build");
+        let Some(channel) = discord::bound_channel(&manager, shared.guild_id).await else {
+            return;
+        };
+        let _ = shared
+            .events
+            .send(AppEvent::Listeners(discord::has_listeners(
+                &ctx,
+                shared.guild_id,
+                channel,
+            )));
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
@@ -114,14 +140,14 @@ async fn run() -> Result<()> {
     let (hub, pacer_rx) = AudioHub::new(cfg.audio.buffer_depth_ms);
     let cancel = Arc::new(AtomicBool::new(false));
     let state = Arc::new(Mutex::new(NowPlaying::default()));
-    let (tx, _rx) = broadcast::channel::<AppEvent>(64);
+    let (tx, timer_rx) = broadcast::channel::<AppEvent>(64);
 
     // AUD-009: a consumer exists from this moment on, before Spotify can ever select us.
     // Without it the ring fills, Sink::write blocks, and the Spotify client appears frozen.
     tokio::spawn(null_pacer(hub.clone(), pacer_rx));
 
     let (spot, spirc_task, events) = spotify::build(&cfg, hub.ring.clone(), cancel.clone()).await?;
-    let spirc_handle = tokio::spawn(spirc_task);
+    let mut spirc_handle = tokio::spawn(spirc_task);
     tokio::spawn(spotify::pump_events(
         events,
         state.clone(),
@@ -129,40 +155,123 @@ async fn run() -> Result<()> {
         tx.clone(),
     ));
 
-    let spot = Arc::new(spot);
+    let guild_id = GuildId::new(cfg.discord.guild_id);
+    let spot = Arc::new(Mutex::new(Arc::new(spot)));
+    let idle = Arc::new(Mutex::new(Idle::new(cfg.timers.clone())));
     let shared = Arc::new(Shared {
         hub: hub.clone(),
-        guild_id: GuildId::new(cfg.discord.guild_id),
-        state,
+        guild_id,
+        state: state.clone(),
         spot: spot.clone(),
         cfg: cfg.clone(),
+        idle: idle.clone(),
+        events: tx.clone(),
     });
+
+    // Built here rather than by `register_songbird` so the idle timer task can hold the
+    // same manager and call the identical release path `/speaker off` uses (LIF-005).
+    let manager = songbird::Songbird::serenity();
 
     // EXT-002: GUILD_VOICE_STATES is what lets nakatsu see who is in the bound channel,
     // which the EMPTY_CHANNEL timer depends on.
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
     let mut client = serenity::Client::builder(&cfg.discord.token, intents)
         .event_handler(Handler)
-        .register_songbird()
+        .register_songbird_with(manager.clone())
         .await
         .context("building the Discord client")?;
     client.data.write().await.insert::<Shared>(shared);
 
+    tokio::spawn(timers::run(
+        idle,
+        timer_rx,
+        hub.voice_tx.subscribe(),
+        manager.clone(),
+        guild_id,
+        client.http.clone(),
+        cfg.text.notify_channel_id.map(ChannelId::new),
+    ));
+
     let shard_manager = client.shard_manager.clone();
     let mut discord = tokio::spawn(async move { client.start().await });
+
+    // LIF-006. The Spirc task ending is the only signal that the session died: host sleep,
+    // hibernation, and network loss all terminate it, and it never self-recovers.
+    let supervisor = {
+        let (cfg, hub, cancel, state, tx, spot, manager) = (
+            cfg.clone(),
+            hub.clone(),
+            cancel.clone(),
+            state.clone(),
+            tx.clone(),
+            spot.clone(),
+            manager.clone(),
+        );
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                let _ = (&mut spirc_handle).await;
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                tracing::warn!("Spotify session ended, rebuilding");
+
+                // Retry inside this loop rather than the outer one: `spirc_handle` has
+                // already completed and polling it a second time panics.
+                loop {
+                    tokio::time::sleep(backoff).await;
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // Capped so a long outage does not turn into an hour of silence.
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+
+                    match spotify::build(&cfg, hub.ring.clone(), cancel.clone()).await {
+                        Ok((next, task, events)) => {
+                            backoff = Duration::from_secs(1);
+                            spirc_handle = tokio::spawn(task);
+                            tokio::spawn(spotify::pump_events(
+                                events,
+                                state.clone(),
+                                hub.ring.clone(),
+                                tx.clone(),
+                            ));
+                            *spot.lock().unwrap() = Arc::new(next);
+                            tracing::info!("Spotify session rebuilt");
+
+                            // LIF-007. A no-op unless the voice connection was lost too,
+                            // which is the host-sleep case rather than plain session death.
+                            match discord::restore(&manager, &hub, guild_id).await {
+                                Ok(Some(c)) => tracing::info!("restored voice connection to {c}"),
+                                Ok(None) => {}
+                                Err(e) => tracing::error!("restoring voice connection: {e}"),
+                            }
+                            break;
+                        }
+                        Err(e) => tracing::error!("rebuilding the Spotify session: {e}"),
+                    }
+                }
+            }
+        })
+    };
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => tracing::info!("shutdown requested"),
         r = &mut discord => { tracing::error!("Discord client exited: {r:?}"); }
     }
 
-    // LIF-008. Order matters: terminating the consumer before Spirc deadlocks the player
-    // thread on a full ring buffer.
-    let _ = spot.spirc.shutdown();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), spirc_handle).await;
+    // LIF-008 and AC-035. Order matters: terminating the consumer before Spirc deadlocks
+    // the player thread on a full ring buffer.
+    //
+    // `cancel` goes first only so the supervisor does not race in with a rebuild; it also
+    // releases a writer already blocked on a full ring, which is what keeps the 5 s budget
+    // reachable in the worst case.
     cancel.store(true, Ordering::Relaxed);
+    let _ = spot.lock().unwrap().clone().spirc.shutdown();
     hub.ring.wake_writer();
-    shard_manager.shutdown_all().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), supervisor).await;
+    // AC-035 allows 5 s in total, and `shutdown_all` waits on the gateway.
+    let _ = tokio::time::timeout(Duration::from_secs(2), shard_manager.shutdown_all()).await;
     tracing::info!("clean exit");
     Ok(())
 }

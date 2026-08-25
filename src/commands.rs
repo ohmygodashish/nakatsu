@@ -11,9 +11,12 @@ use serenity::all::{
 };
 use serenity::client::Context;
 
+use tokio::sync::broadcast;
+
 use crate::audio::AudioHub;
 use crate::config::Config;
-use crate::spotify::{NowPlaying, SpotifySession};
+use crate::spotify::{AppEvent, NowPlaying, SpotifySession};
+use crate::timers::Idle;
 
 /// Section 3.6. What a transport command does when nakatsu is not the active device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,8 +182,12 @@ pub struct Shared {
     pub hub: Arc<AudioHub>,
     pub guild_id: GuildId,
     pub state: Arc<Mutex<NowPlaying>>,
-    pub spot: Arc<SpotifySession>,
+    /// Swapped wholesale by the supervisor on session rebuild (LIF-006), so every command
+    /// must read it fresh rather than caching a `Spirc`.
+    pub spot: Arc<Mutex<Arc<SpotifySession>>>,
     pub cfg: Config,
+    pub idle: Arc<Mutex<Idle>>,
+    pub events: broadcast::Sender<AppEvent>,
 }
 
 impl serenity::prelude::TypeMapKey for Shared {
@@ -237,6 +244,8 @@ pub fn register() -> Vec<CreateCommand> {
                 .add_string_choice("track", "track"),
             ),
         CreateCommand::new("nowplaying").description("Show the current track"),
+        CreateCommand::new("forget")
+            .description("Delete the saved Spotify credentials and re-pair over the local network"),
         CreateCommand::new("status").description("Show nakatsu's voice, Spotify and buffer state"),
     ]
 }
@@ -284,6 +293,10 @@ pub async fn handle(
                 .await?
                 {
                     Bound { channel, warnings } => {
+                        // LIF-003 and LIF-004 both arm at this moment, and only this one.
+                        let _ = shared.events.send(AppEvent::Bound {
+                            occupied: crate::discord::has_listeners(ctx, guild_id, channel),
+                        });
                         let mut s = format!(
                             "Bound to <#{channel}>. Select **nakatsu** in your Spotify device list."
                         );
@@ -299,7 +312,7 @@ pub async fn handle(
             );
         }
         ("speaker", Some("off")) => {
-            crate::discord::speaker_off(ctx, guild_id).await?;
+            crate::discord::speaker_off(&*manager(ctx).await, guild_id).await?;
             return Ok(text(
                 "Released the voice channel. nakatsu is still in your Spotify device list.",
             ));
@@ -307,9 +320,10 @@ pub async fn handle(
         _ => {}
     }
 
-    // The guard is released before any await; `NowPlaying` is behind a std mutex.
+    // Both guards are released before any await; these are std mutexes.
     let np = shared.state.lock().unwrap().clone();
-    let spirc = &shared.spot.spirc;
+    let spot = shared.spot.lock().unwrap().clone();
+    let spirc = &spot.spirc;
     use InactivePolicy::{Refuse, Steal};
 
     let (policy, action): (_, Action) = match name {
@@ -348,6 +362,18 @@ pub async fn handle(
         }
 
         "nowplaying" => return Ok(nowplaying(&np)),
+        // AC-005. Deleting the blob alone changes nothing until the session restarts, so
+        // shut the current Spirc down and let the supervisor rebuild it: with no cached
+        // credentials, `build` falls through to zeroconf, which is local-network-only.
+        "forget" => {
+            crate::spotify::forget(&shared.cfg)?;
+            spirc.shutdown().ok();
+            return Ok(text(
+                "Deleted the saved Spotify credentials and restarted the session. \
+                 nakatsu is now discoverable only from this local network; select it in \
+                 a Spotify client here to pair again.",
+            ));
+        }
         "status" => return Ok(text(status_text(&gather_status(ctx, shared, &np).await))),
         _ => anyhow::bail!("Unknown command."),
     };
@@ -414,24 +440,30 @@ fn nowplaying(np: &NowPlaying) -> CreateInteractionResponseMessage {
     CreateInteractionResponseMessage::new().embed(embed)
 }
 
+async fn manager(ctx: &Context) -> Arc<songbird::Songbird> {
+    songbird::get(ctx)
+        .await
+        .expect("songbird registered at client build")
+}
+
 async fn gather_status(ctx: &Context, shared: &Arc<Shared>, np: &NowPlaying) -> Status {
     // The drain-role flag, not the gateway, is the authority on whether audio is flowing.
-    let bound = shared.hub.voice_bound().then(|| {
-        let me = ctx.cache.current_user().id;
-        ctx.cache
-            .guild(shared.guild_id)
-            .and_then(|g| g.voice_states.get(&me).and_then(|vs| vs.channel_id))
-    });
+    let bound = match shared.hub.voice_bound() {
+        true => crate::discord::bound_channel(&*manager(ctx).await, shared.guild_id).await,
+        false => None,
+    };
     Status {
-        bound: bound.flatten(),
+        bound,
         activated: np.activated,
         playing: np.playing,
         occupancy_ms: shared.hub.ring.occupancy_ms(),
         buffer_depth_ms: shared.cfg.audio.buffer_depth_ms,
-        // ponytail: the idle timer state machine is milestone 3 work (LIF-001). Until it
-        // exists there is no armed timer to report, so this is honestly None rather than
-        // a fabricated deadline. Wire it to the timer task when that lands.
-        timer: None,
+        timer: shared.idle.lock().unwrap().armed().map(|(name, at)| {
+            (
+                name,
+                at.saturating_duration_since(tokio::time::Instant::now()),
+            )
+        }),
         remote_visibility: shared.cfg.spotify.remote_visibility,
     }
 }

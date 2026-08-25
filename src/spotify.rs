@@ -28,8 +28,9 @@ use crate::audio::Ring;
 use crate::config::Config;
 use crate::sink::DiscordSink;
 
-/// What the rest of the process needs to know about Spotify state changes.
-/// Consumed by the idle timer state machine and the "selected but not bound" notice.
+/// Every state change the idle timer machine and the AC-007 notice react to. One channel
+/// carries both sides, Spotify and Discord, because the timers only make sense together:
+/// `PAUSED` is armed by a Spotify event but only while a voice connection exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEvent {
     Playing,
@@ -39,6 +40,14 @@ pub enum AppEvent {
     Activated,
     /// Playback moved elsewhere. Not an error condition (SPT-006).
     Deactivated,
+    /// A voice connection was established. `occupied` is LIF-004's precondition.
+    Bound {
+        occupied: bool,
+    },
+    /// The voice connection is gone, by command, timer, or forced disconnect.
+    Released,
+    /// Whether a non-bot member is present in the bound channel.
+    Listeners(bool),
 }
 
 /// Section 4.5, with three amendments forced by the librespot 0.8.0 API:
@@ -132,6 +141,24 @@ fn harden(path: &Path) -> Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn harden(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+/// AC-005. Deletes the cached credential blob, so the next session build has nothing to
+/// resume from and falls back to zeroconf, which is local-network-only by definition.
+///
+/// Only the credential file goes: the audio and volume caches hold no secret and throwing
+/// them away would just cost the operator a re-download.
+pub fn forget(cfg: &Config) -> Result<()> {
+    let path = cfg.spotify.cache_dir.join("credentials.json");
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            tracing::info!("deleted {}", path.display());
+            Ok(())
+        }
+        // Already absent is the desired end state, not a failure.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("deleting {}", path.display())),
+    }
 }
 
 /// Obtains credentials, preferring the cache. With no cached blob, blocks on zeroconf

@@ -1,7 +1,7 @@
 //! The Discord side: voice binding and the `/speaker on` preflight.
 //!
-//! Milestone 1 implements binding, moving, and release. The full ten-row preflight of
-//! section 4.7, the transport commands, and the idle timers land in later milestones.
+//! Binding, moving, and release. `speaker_off` is the single release path: `/speaker off`,
+//! every idle timer expiry, and shutdown all call it (LIF-005).
 
 use std::sync::Arc;
 
@@ -165,11 +165,38 @@ pub async fn speaker_on(
         return Ok(BindOutcome::Moved { channel: target });
     }
 
-    // Order below is significant (PAT-003, spec 9.6).
+    attach(
+        &manager,
+        hub,
+        guild_id,
+        target,
+        Some(channel_bitrate(&channel)),
+    )
+    .await?;
+
+    Ok(BindOutcome::Bound {
+        channel: target,
+        warnings,
+    })
+}
+
+/// Joins and hands the drain role over. Order below is significant (PAT-003, spec 9.6).
+///
+/// `bitrate` of `None` leaves the driver's existing setting alone, which is what a
+/// reconnect to an already-configured call wants.
+async fn attach(
+    manager: &songbird::Songbird,
+    hub: &Arc<AudioHub>,
+    guild_id: GuildId,
+    target: ChannelId,
+    bitrate: Option<i32>,
+) -> Result<()> {
     let call = manager.join(guild_id, target).await?;
     let mut driver = call.lock().await;
     // GUD-002: match the channel rather than leaving songbird at its default.
-    driver.set_bitrate(Bitrate::Bits(channel_bitrate(&channel)));
+    if let Some(b) = bitrate {
+        driver.set_bitrate(Bitrate::Bits(b));
+    }
 
     hub.ring.flush(); // FLS-003
     hub.voice_tx.send(true)?; // transfer the drain role BEFORE constructing the reader
@@ -177,11 +204,60 @@ pub async fn speaker_on(
     // One permanent track for the lifetime of the connection, never per Spotify track
     // (CSM-003). Track volume is left at 1.0 forever (AUD-010, validation item 12).
     driver.play_only_input(RawAdapter::new(reader, SAMPLE_RATE, CHANNELS).into());
+    Ok(())
+}
 
-    Ok(BindOutcome::Bound {
-        channel: target,
-        warnings,
-    })
+/// LIF-007. Reattaches after a session rebuild if the voice connection was lost but not
+/// deliberately released.
+///
+/// The discriminator is songbird's own call registry: `/speaker off` and every timer
+/// expiry go through `speaker_off`, which calls `remove`, so an intentional release
+/// leaves nothing here to restore.
+pub async fn restore(
+    manager: &songbird::Songbird,
+    hub: &Arc<AudioHub>,
+    guild_id: GuildId,
+) -> Result<Option<ChannelId>> {
+    if hub.voice_bound() {
+        return Ok(None); // the reader survived; nothing was lost
+    }
+    let Some(call) = manager.get(guild_id) else {
+        return Ok(None);
+    };
+    let channel = call.lock().await.current_channel();
+    // ponytail: songbird forgets the channel once it gives up reconnecting, and nakatsu
+    // does not shadow it. That case needs a fresh `/speaker on`. Store the last channel
+    // id here if live testing shows songbird dropping calls across host sleep.
+    let Some(channel) = channel else {
+        return Ok(None);
+    };
+    let channel = ChannelId::new(channel.0.get());
+    attach(manager, hub, guild_id, channel, None).await?;
+    Ok(Some(channel))
+}
+
+/// LIF-004. Whether anyone who is not a bot is in `channel`.
+///
+/// Reads `voice_states`, never `guild.members`: Discord populates `VoiceState::member` in
+/// the gateway payload itself, so this needs no privileged intent (D-7).
+pub fn has_listeners(ctx: &Context, guild_id: GuildId, channel: ChannelId) -> bool {
+    let me = ctx.cache.current_user().id;
+    ctx.cache
+        .guild(guild_id)
+        .map(|g| {
+            g.voice_states
+                .values()
+                .filter(|vs| vs.channel_id == Some(channel))
+                .any(|vs| vs.user_id != me && !vs.member.as_ref().is_some_and(|m| m.user.bot))
+        })
+        .unwrap_or(false)
+}
+
+/// The channel nakatsu is currently connected to, according to songbird.
+pub async fn bound_channel(manager: &songbird::Songbird, guild_id: GuildId) -> Option<ChannelId> {
+    let call = manager.get(guild_id)?;
+    let c = call.lock().await.current_channel()?;
+    Some(ChannelId::new(c.0.get()))
 }
 
 /// Discord's own default for a voice channel that reports none.
@@ -201,10 +277,7 @@ async fn set_bitrate(manager: &songbird::Songbird, guild_id: GuildId, bitrate: i
 ///
 /// Dropping the call drops the `VoiceReader`, whose `Drop` restores the drain role to the
 /// Null Pacer (CSM-004). Nothing here touches `voice_tx` directly, by design.
-pub async fn speaker_off(ctx: &Context, guild_id: GuildId) -> Result<()> {
-    let manager = songbird::get(ctx)
-        .await
-        .expect("songbird registered at client build");
+pub async fn speaker_off(manager: &songbird::Songbird, guild_id: GuildId) -> Result<()> {
     // SPT-005: only the Discord side is torn down. The Spirc session stays alive and
     // nakatsu remains visible in the Spotify device list.
     manager.remove(guild_id).await?;
