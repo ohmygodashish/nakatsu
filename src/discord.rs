@@ -9,6 +9,8 @@ use anyhow::{anyhow, Context as _, Result};
 use serenity::all::{ChannelId, ChannelType, GuildId, Permissions, UserId};
 use serenity::client::Context;
 use songbird::input::RawAdapter;
+use songbird::tracks::PlayMode;
+use songbird::{Event, EventContext, TrackEvent};
 // songbird 0.6.0 re-exports opus2's Bitrate (`Bitrate::Bits`). This replaced songbird
 // 0.5.0's own `Bitrate::BitsPerSecond` and is a breaking change its changelog does not list.
 use songbird::driver::Bitrate;
@@ -203,8 +205,34 @@ async fn attach(
     let reader = VoiceReader::new(hub);
     // One permanent track for the lifetime of the connection, never per Spotify track
     // (CSM-003). Track volume is left at 1.0 forever (AUD-010, validation item 12).
-    driver.play_only_input(RawAdapter::new(reader, SAMPLE_RATE, CHANNELS).into());
+    let handle = driver.play_only_input(RawAdapter::new(reader, SAMPLE_RATE, CHANNELS).into());
+    // Spec 9.6. Without this the only symptom of a dead track is silence: songbird stops
+    // it, `VoiceReader::drop` quietly hands the drain role back, and nakatsu keeps sitting
+    // in the channel. CON-016 hid here for exactly that reason.
+    handle.add_event(Event::Track(TrackEvent::Error), TrackErrorLog)?;
     Ok(())
+}
+
+/// Names the one fault nothing else reports (CSM-003).
+struct TrackErrorLog;
+
+#[serenity::async_trait]
+impl songbird::EventHandler for TrackErrorLog {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        let EventContext::Track(states) = ctx else {
+            return None;
+        };
+        for (state, _) in *states {
+            if let PlayMode::Errored(e) = &state.playing {
+                tracing::error!(
+                    "songbird stopped the voice track: {e}. Nothing is audible in the \
+                     voice channel; `/status` will report the drain role as lost, and \
+                     `/speaker on` rebuilds the track."
+                );
+            }
+        }
+        None
+    }
 }
 
 /// LIF-007. Reattaches after a session rebuild if the voice connection was lost but not
