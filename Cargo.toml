@@ -43,6 +43,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 proptest = "1"
 tokio = { version = "1", features = ["test-util"] }
+# tests/handoff.rs drives the real DiscordSink, so it needs librespot's Sink trait and
+# packet types. Feature flags must match the [dependencies] entry exactly or cargo
+# unifies them into a build that pulls rodio back in, breaking ARC-002.
+librespot-playback = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [profile.release]
 lto = "thin"

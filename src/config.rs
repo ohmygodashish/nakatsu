@@ -17,12 +17,8 @@ pub struct Config {
     pub spotify: Spotify,
     #[serde(default)]
     pub audio: Audio,
-    // Parsed and validated now; read by the idle timer state machine in milestone 3.
-    #[allow(dead_code)]
     #[serde(default)]
     pub timers: Timers,
-    // Read by the AC-007 "selected but not bound" notice in milestone 3.
-    #[allow(dead_code)]
     #[serde(default)]
     pub text: Text,
 }

@@ -1,15 +1,5 @@
-//! nakatsu: a Spotify Connect receiver that renders into a Discord voice channel.
-//!
-//! Spec: docs/spec-architecture.md
-//! Pinned-library verification: docs/spec-verification.md
-
-mod audio;
-mod commands;
-mod config;
-mod discord;
-mod sink;
-mod spotify;
-mod timers;
+//! Process wiring: startup order, the serenity event handler, the session supervisor, and
+//! the LIF-008 shutdown sequence. Everything else lives in the library (`src/lib.rs`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,11 +15,12 @@ use serenity::client::{Context, EventHandler};
 use songbird::SerenityInit;
 use tokio::sync::broadcast;
 
-use crate::audio::{null_pacer, AudioHub};
-use crate::commands::Shared;
-use crate::config::Config;
-use crate::spotify::{AppEvent, NowPlaying};
-use crate::timers::Idle;
+use nakatsu::audio::{null_pacer, AudioHub};
+use nakatsu::commands::Shared;
+use nakatsu::config::Config;
+use nakatsu::spotify::{AppEvent, NowPlaying};
+use nakatsu::timers::Idle;
+use nakatsu::{commands, config, discord, spotify, timers};
 
 struct Handler;
 

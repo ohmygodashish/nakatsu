@@ -19,8 +19,14 @@ use crate::audio::{Ring, CHANNELS, SAMPLE_RATE};
 /// conversion is unconditional. VER-001.
 const LIBRESPOT_RATE: u32 = 44_100;
 
-/// Input frames per resampler call. gcd(44100, 48000) = 300, so rubato rounds this to a
-/// multiple of 147 input frames (1029 in, 1120 out at this setting), roughly 23 ms.
+/// Input frames per resampler call: 1024 in, 1120 out, roughly 23 ms.
+///
+/// `FftFixedIn` is overlap-add, so the *first* chunk after construction or after a reset
+/// returns zero output frames while the overlap buffer fills. Audio therefore starts
+/// reaching the ring only after about two chunks, and a flush restarts that warm-up. It
+/// costs one chunk of silence at a track change, which is within the FLS-007 tolerance and
+/// far below what the ring itself buffers, but it does mean a sub-chunk write produces
+/// nothing at all and that is not a stall.
 const CHUNK_FRAMES: usize = 1024;
 
 pub struct DiscordSink {
