@@ -16,7 +16,6 @@ synced to your library, and Spotify-only playlists, plays through nakatsu with n
 ## Table of contents
 
 - [How it works](#how-it-works)
-- [Project status](#project-status)
 - [Requirements](#requirements)
 - [Build](#build)
 - [Discord bot setup](#discord-bot-setup)
@@ -25,7 +24,6 @@ synced to your library, and Spotify-only playlists, plays through nakatsu with n
 - [Commands](#commands)
 - [Troubleshooting](#troubleshooting)
 - [Legal and risk](#legal-and-risk)
-- [Documentation](#documentation)
 
 ## How it works
 
