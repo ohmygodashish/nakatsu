@@ -99,8 +99,13 @@ pub fn fmt_ms(ms: u32) -> String {
 /// The facts AC-032 requires `/status` to report, gathered by the caller so the
 /// rendering stays pure and testable.
 pub struct Status {
-    /// `Some` only when the drain role is held by the Voice Reader.
-    pub bound: Option<ChannelId>,
+    /// The channel songbird holds a call in. Independent of the drain role: songbird can
+    /// still be connected after the Voice Reader has gone away.
+    pub channel: Option<ChannelId>,
+    /// Whether the Voice Reader holds the drain role (PAT-001). Only both together mean
+    /// audio is actually reaching Discord, so `/status` reports them separately rather
+    /// than collapsing "no call" and "no reader" into one misleading "not bound".
+    pub draining: bool,
     pub activated: bool,
     pub playing: bool,
     pub occupancy_ms: u32,
@@ -111,9 +116,13 @@ pub struct Status {
 }
 
 pub fn status_text(s: &Status) -> String {
-    let voice = match s.bound {
-        Some(c) => format!("bound to <#{c}>"),
-        None => "not bound".into(),
+    let voice = match (s.channel, s.draining) {
+        (Some(c), true) => format!("bound to <#{c}>"),
+        (Some(c), false) => {
+            format!("in <#{c}> but the drain role was lost, so nobody can hear it")
+        }
+        (None, true) => "drain role held with no voice call; run `/speaker on` again".into(),
+        (None, false) => "not bound".into(),
     };
     let timer = match s.timer {
         Some((name, left)) => format!("{name}, {} remaining", fmt_ms(left.as_millis() as u32)),
@@ -447,13 +456,9 @@ async fn manager(ctx: &Context) -> Arc<songbird::Songbird> {
 }
 
 async fn gather_status(ctx: &Context, shared: &Arc<Shared>, np: &NowPlaying) -> Status {
-    // The drain-role flag, not the gateway, is the authority on whether audio is flowing.
-    let bound = match shared.hub.voice_bound() {
-        true => crate::discord::bound_channel(&*manager(ctx).await, shared.guild_id).await,
-        false => None,
-    };
     Status {
-        bound,
+        channel: crate::discord::bound_channel(&*manager(ctx).await, shared.guild_id).await,
+        draining: shared.hub.voice_bound(),
         activated: np.activated,
         playing: np.playing,
         occupancy_ms: shared.hub.ring.occupancy_ms(),
@@ -590,7 +595,8 @@ mod tests {
 
     fn a_status() -> Status {
         Status {
-            bound: Some(ChannelId::new(42)),
+            channel: Some(ChannelId::new(42)),
+            draining: true,
             activated: true,
             playing: true,
             occupancy_ms: 180,
@@ -619,7 +625,8 @@ mod tests {
     #[test]
     fn status_is_legible_when_nothing_is_bound_or_armed() {
         let t = status_text(&Status {
-            bound: None,
+            channel: None,
+            draining: false,
             activated: false,
             playing: false,
             timer: None,
@@ -630,6 +637,28 @@ mod tests {
         let low = t.to_lowercase();
         assert!(low.contains("not bound"), "{t}");
         assert!(low.contains("none"), "unarmed timer must say so: {t}");
+    }
+
+    /// The two halves of "bound" fail independently, and a status line that hides which
+    /// one broke is what sent this bug hunt down the wrong path once already.
+    #[test]
+    fn status_distinguishes_a_lost_call_from_a_lost_drain_role() {
+        let stalled = status_text(&Status {
+            draining: false,
+            ..a_status()
+        });
+        assert!(stalled.contains("<#42>"), "still in the channel: {stalled}");
+        assert!(!stalled.contains("bound to"), "must not claim health: {stalled}");
+
+        let orphaned = status_text(&Status {
+            channel: None,
+            ..a_status()
+        });
+        assert!(!orphaned.contains("<#"), "no channel to name: {orphaned}");
+        assert!(
+            !orphaned.to_lowercase().contains("not bound"),
+            "a held drain role is not the same as nothing bound: {orphaned}"
+        );
     }
 
     #[test]
