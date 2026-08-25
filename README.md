@@ -64,26 +64,6 @@ that: when no one is listening, audio is still drained at real-time rate and thr
 Spotify behaves completely normally. Binding to a voice channel is therefore a handoff of the
 drain role, not a start operation.
 
-## Project status
-
-**Milestones 1 through 3 of 4 are complete.** The audio path, the full command surface, the
-three idle timers, session recovery, and clean shutdown are all built. What is left is
-integration tests and CI.
-
-None of it has been run against a live Spotify account or a live Discord gateway. Every claim
-below rests on the compiler and 40 unit tests.
-
-| Milestone | Contents | Status |
-|---|---|---|
-| 1 | Config, rustls provider, zeroconf pairing, ring buffer, sink, Null Pacer, `/speaker on`, `/speaker off` | Done |
-| 2 | Transport commands, activation policy, `/nowplaying`, `/status` | Done |
-| 3 | Idle timers, session supervisor, `/forget`, clean shutdown | Done |
-| 4 | Integration tests, CI matrix | Not started |
-
-If you run it today you get a working Spotify Connect speaker in Discord. You control playback
-from your Spotify client, which is the intended usage anyway; the slash commands are a
-convenience layer on top.
-
 ## Requirements
 
 | Requirement | Notes |
@@ -305,6 +285,11 @@ concrete enforcement of this. The project is deliberately single-guild for the s
 
 Discord's own Developer Terms of Service present no specific conflict. Standard bot operation
 is all that is involved on that side.
+
+**Secrets and their handling** are documented in [SECURITY.md](SECURITY.md): the bot token,
+the Spotify credential cache, how to revoke either, and how to report a vulnerability
+privately. Read it before your first run, and re-read the "Do not publish this bot" section
+before you ever consider sharing an invite link.
 
 You are the operator. This is your decision and your risk.
 
