@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context as _, Result};
 use serenity::all::{ChannelId, ChannelType, GuildId, Permissions, UserId};
 use serenity::client::Context;
 use songbird::input::RawAdapter;
@@ -92,16 +92,20 @@ pub async fn speaker_on(
         ));
     }
 
+    // `GuildId::member` checks the cache and falls back to the REST route, which gateway
+    // intents do not gate. Reading `guild.members` directly would have made the preflight
+    // depend on the privileged GUILD_MEMBERS intent, which nakatsu deliberately does not
+    // request: it needs exactly one member record, its own, and only at bind time.
+    let me_member = guild_id
+        .member(&ctx, me)
+        .await
+        .context("looking up nakatsu's own guild member record")?;
     let perms = {
         let guild = ctx
             .cache
             .guild(guild_id)
             .ok_or_else(|| anyhow!("guild not cached"))?;
-        let member = guild
-            .members
-            .get(&me)
-            .ok_or_else(|| anyhow!("bot member not cached"))?;
-        guild.user_permissions_in(&channel, member)
+        guild.user_permissions_in(&channel, &me_member)
     };
     if !perms.contains(Permissions::CONNECT) {
         return Err(anyhow!(
