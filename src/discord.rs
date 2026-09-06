@@ -205,11 +205,18 @@ async fn attach(
     let reader = VoiceReader::new(hub);
     // One permanent track for the lifetime of the connection, never per Spotify track
     // (CSM-003). Track volume is left at 1.0 forever (AUD-010, validation item 12).
-    let handle = driver.play_only_input(RawAdapter::new(reader, SAMPLE_RATE, CHANNELS).into());
-    // Spec 9.6. Without this the only symptom of a dead track is silence: songbird stops
-    // it, `VoiceReader::drop` quietly hands the drain role back, and nakatsu keeps sitting
-    // in the channel. CON-016 hid here for exactly that reason.
-    handle.add_event(Event::Track(TrackEvent::Error), TrackErrorLog)?;
+    //
+    // Spec 9.6. Without the error handler the only symptom of a dead track is silence:
+    // songbird stops it, `VoiceReader::drop` quietly hands the drain role back, and
+    // nakatsu keeps sitting in the channel. CON-016 hid here for exactly that reason.
+    //
+    // Chained rather than bound: AUD-010 keeps gain exclusively in librespot's SoftMixer,
+    // and the `TrackHandle` is the only route to a second one. Leaving it an unnamed
+    // temporary makes `set_volume` unreachable rather than merely unused, which is what
+    // the item 12b check in CI enforces.
+    driver
+        .play_only_input(RawAdapter::new(reader, SAMPLE_RATE, CHANNELS).into())
+        .add_event(Event::Track(TrackEvent::Error), TrackErrorLog)?;
     Ok(())
 }
 
