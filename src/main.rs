@@ -32,12 +32,15 @@ impl EventHandler for Handler {
 
         // GUD-001: guild-scoped registration propagates immediately instead of over
         // roughly an hour.
-        if let Err(e) = shared
+        // Both arms log: the success path is emitted after the round trip, so silence
+        // after "connected" is never evidence that registration worked.
+        match shared
             .guild_id
             .set_commands(&ctx.http, commands::register())
             .await
         {
-            tracing::error!("registering guild commands: {e}");
+            Ok(cmds) => tracing::info!("registered {} guild commands", cmds.len()),
+            Err(e) => tracing::error!("registering guild commands: {e}"),
         }
         let _ = Command::set_global_commands(&ctx.http, vec![]).await;
     }
