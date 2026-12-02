@@ -1,4 +1,4 @@
-# nakatsu
+<h1 align="center"><img src="assets/banner.webp" alt="nakatsu"></h1>
 
 A self-hosted Discord bot, written in Rust, that registers itself as a **Spotify Connect
 device**. Select nakatsu from the device list in any Spotify client and the audio is streamed

@@ -11,12 +11,14 @@ on:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'assets/**'
       - '.gitignore'
       - 'LICENSE'
   pull_request:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'assets/**'
       - '.gitignore'
       - 'LICENSE'
 
